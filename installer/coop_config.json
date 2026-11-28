@@ -1,0 +1,21 @@
+{
+  "MaxPlayers": 4,
+  "Role": "Auto",
+  "DefaultLobbyVisibility": "Hidden",
+  "DisableAutoPauseInCoop": true,
+  "NetworkTimeoutSeconds": 90,
+  "NetworkBufferMB": 8,
+  "SendRateMinKB": 512,
+  "SendRateMaxMB": 16,
+  "ReconnectMaxAttempts": 10,
+  "ReconnectAttemptTimeoutSeconds": 45,
+  "FriendMarkerIntervalMs": 350,
+  "EnableCrashShield": true,
+  "FixExitCrashes": true,
+  "AutoExportDesktopReportOnExit": false,
+  "AutoCheckUpdates": true,
+  "UpdateRepo": "HerrDrobot/Space-Engineers-2-Coop-Mod",
+  "Language": "de",
+  "ShowMainMenuBadge": true,
+  "ShowFriendMarkers": true
+}

@@ -1,0 +1,11 @@
+{
+    "version":  "2.2.0",
+    "tag":  "v2.2.0",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.2.0.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.2.0/SE2-Coop4P-Freunde-v2.2.0.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.2.0",
+    "zipSha256":  "371A555AF490FA1735FAAE9326F9F95586FE190F357EB24697A271B00AC5187C",
+    "dllSha256":  "C65D4C6727032F788DEE939BC53F7C23F08CC7B70A9B9D8F291E9FFC03D6A33D",
+    "releaseNotes":  "Auto-Updater (In-Game Button + Desktop-Launcher) und 1-Klick Release-Publisher",
+    "publishedAt":  "2026-11-28T23:40:50Z"
+}

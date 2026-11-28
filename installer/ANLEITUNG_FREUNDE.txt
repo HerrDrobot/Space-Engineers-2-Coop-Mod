@@ -1,0 +1,51 @@
+========================================================================
+  SPACE ENGINEERS 2 - 4-SPIELER CO-OP MOD (v2.2.0)
+  Perfekt optimiert für Host + bis zu 3 Freunde (4 Spieler gesamt)
+========================================================================
+
+WICHTIG: Alle Mitspieler (Host und alle Freunde) sollten diesen Ordner
+einmalig per "Installieren.bat" installieren. Danach kümmern sich der
+In-Game-Updater und der Desktop-Launcher automatisch um alle Updates!
+
+WAS IST NEU IN v2.2.0:
+- Automatischer 1-Klick-Updater für Freunde (GitHub Releases):
+  * Die Mod prüft beim Spielstart im Hintergrund, ob auf GitHub eine neue
+    Version vorliegt.
+  * Im Hauptmenü erscheint bei einem Update sofort ein Button:
+    "Update vX.Y.Z installieren & neu starten" — 1 Klick lädt das Update,
+    verifiziert die SHA256-Prüfsumme, installiert es und startet SE2 neu!
+  * Zusätzlich wird auf dem Desktop die Verknüpfung
+    "Space Engineers 2 (Co-op Launcher)" angelegt: Ein Doppelklick
+    prüft/installiert neue Updates sofort und startet danach das Spiel!
+  * Persönliche Einstellungen in coop_config.json bleiben bei jedem
+    Update erhalten.
+
+WAS WAR NEU IN v2.1.0:
+- Handbohrer-Erzdetektor für beigetretene Spieler repariert (SyncProperty & _localCharacter)
+- Karten-Absturz (Taste M) auf Clients behoben
+- Rejoin nach Absturz/Disconnect repariert (Zombie-Peer-Watchdog + Broken-Session Reset)
+- Exit-Crash- & RuntimeTypeModel-Stabilitätsfixes
+
+EINMALIGE ERSTINSTALLATION (FÜR HOST UND ALLE FREUNDE):
+1. Doppelklick auf "Installieren.bat"
+   (Installiert SE2CoopMod.dll + Updater-Skripte nach Game2\Plugins\SE2Coop4P\
+    und erstellt die Desktop-Verknüpfung "Space Engineers 2 (Co-op Launcher)")
+2. Startparameter wird dabei in die Zwischenablage kopiert:
+   -plugins:Game2\Plugins\SE2Coop4P\SE2CoopMod.dll
+3. In Steam -> Rechtsklick auf Space Engineers 2 -> Eigenschaften ->
+   Allgemein -> Startoptionen -> Strg+V einfügen (nur 1x nötig!).
+4. Danach Space Engineers 2 entweder über "Space Engineers 2 (Co-op Launcher)"
+   auf dem Desktop starten (Auto-Update + Start) oder normal über Steam
+   (dann zeigt das Hauptmenü-Banner Updates an und installiert per 1 Klick).
+
+SO SPIELT IHR ZU VIERT (1 Host + 3 Freunde):
+1. Host lädt oder erstellt seine Welt normal.
+2. Host drückt im Spiel ESC -> Rechts erscheint "CO-OP MULTIPLAYER v2.2.0".
+3. Host klickt "Steam-Freunde einladen" ODER "Join-Code kopieren".
+4. Freunde treten über Steam-Einladung oder Hauptmenü -> Join-Code bei.
+5. ESC-Pause ist für den Host automatisch deaktiviert, damit Freunde während
+   Host-Menüs nicht per Timeout getrennt werden.
+
+DEINSTALLATION:
+- Doppelklick auf "Deinstallieren.bat" und Startoption in Steam wieder leeren.
+========================================================================
