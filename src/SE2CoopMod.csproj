@@ -6,9 +6,9 @@
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>2.2.0.0</Version>
-    <AssemblyVersion>2.2.0.0</AssemblyVersion>
-    <FileVersion>2.2.0.0</FileVersion>
+    <Version>2.2.1.0</Version>
+    <AssemblyVersion>2.2.1.0</AssemblyVersion>
+    <FileVersion>2.2.1.0</FileVersion>
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>bin\Release\</OutputPath>
@@ -86,6 +86,10 @@
     </Reference>
     <Reference Include="VRage.Voxels">
       <HintPath>$(SE2GameDir)\VRage.Voxels.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="VRage.Analytics">
+      <HintPath>$(SE2GameDir)\VRage.Analytics.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>

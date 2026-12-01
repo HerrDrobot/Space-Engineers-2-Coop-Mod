@@ -10,17 +10,23 @@ using System.Threading;
 using Keen.Game2.Client.GameSystems.Colonization;
 using Keen.Game2.Client.GameSystems.OreDetection;
 using Keen.Game2.Client.GameSystems.PlayerControl;
+using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents;
+using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents.Events;
 using Keen.Game2.Client.WorldObjects.Character;
 using Keen.Game2.Client.WorldObjects.ColonizationMap;
 using Keen.Game2.Client.WorldObjects.Tools.Voxels;
 using Keen.Game2.Game.Networking;
 using Keen.Game2.Simulation.GameSystems.Colonization;
 using Keen.Game2.Simulation.GameSystems.Discoveries;
+using Keen.Game2.Simulation.GameSystems.FastTravel;
 using Keen.Game2.Simulation.GameSystems.Ownership;
 using Keen.Game2.Simulation.GameSystems.Player;
 using Keen.Game2.Simulation.WorldObjects.Characters;
 using Keen.Game2.Simulation.WorldObjects.Tools;
+using Keen.VRage.Analytics;
 using Keen.VRage.Core.Game.Components;
+using Keen.VRage.Core.Game.Data;
+using Keen.VRage.Core.Game.GameSystems.OWT;
 using Keen.VRage.Core.Game.Systems;
 using Keen.VRage.Core.Platform.CrashReporting;
 using Keen.VRage.Core.Services.Data;
@@ -30,6 +36,7 @@ using Keen.VRage.DCS.Components;
 using Keen.VRage.DCS.CoreData;
 using Keen.VRage.Library.Collections;
 using Keen.VRage.Library.Diagnostics;
+using Keen.VRage.Library.Mathematics;
 using Keen.VRage.Library.Reflection;
 using Keen.VRage.Library.Serialization;
 using Keen.VRage.Library.Serialization.Binary.TypeModel;
@@ -59,6 +66,7 @@ public static class CoopStabilityPatches
     private static bool _steamSendPatched;
     private static bool _gnsPatchesInstalled;
     private static bool _mapPatchesInstalled;
+    private static bool _analyticsPatchesInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static bool _logFilterInstalled;
@@ -97,11 +105,22 @@ public static class CoopStabilityPatches
     private static FieldInfo? _colProgModelField;
     private static FieldInfo? _colProgModelLoadedField;
     private static FieldInfo? _colProgSectorsField;
-    private static MethodInfo? _colSyncProgressMethod;
     private static long _lastProgressRetryTicks;
     private static readonly Dictionary<Type, object> _fallbackPerPlayerData = new();
     private static ColonizationProgressModel? _fallbackProgressModel;
+    private static readonly SectorStageDefinition _fallbackStageDef = new();
     private static PropertyInfo? _sectorModelIdProp;
+    private static int _syncProgressInFlight;
+
+    // AnalyticsSessionComponent CrashShield caches
+    private static FieldInfo? _analyticsWorldStartField;
+    private static FieldInfo? _analyticsManagerField;
+    private static FieldInfo? _analyticsSectorsField;
+    private static FieldInfo? _analyticsColProgField;
+    private static FieldInfo? _analyticsFastTravelField;
+    private static FieldInfo? _analyticsPlayersField;
+    private static FieldInfo? _analyticsCharLifeField;
+    private static MethodInfo? _analyticsGenMetaMethod;
 
     private static FieldInfo? _ppdDataField;
     private static FieldInfo? _ppdWhenRepField;
@@ -1332,7 +1351,6 @@ public static class CoopStabilityPatches
                 _colProgModelField = colCliType.GetField("_model", BindingFlags.NonPublic | BindingFlags.Instance);
                 _colProgModelLoadedField = colCliType.GetField("_modelLoaded", BindingFlags.NonPublic | BindingFlags.Instance);
                 _colProgSectorsField = typeof(ColonizationProgressSessionComponent).GetField("_sectors", BindingFlags.NonPublic | BindingFlags.Instance);
-                _colSyncProgressMethod = typeof(ColonizationProgressServerSessionComponent).GetMethod("SyncProgressModel", BindingFlags.Public | BindingFlags.Static);
 
                 MethodInfo? getProgOwnerMethod = colCliType.GetMethod("GetProgressFor", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(IdentityId) }, null);
                 MethodInfo? getProgOwnerRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourGetProgressForOwner), BindingFlags.NonPublic | BindingFlags.Static);
@@ -1392,6 +1410,30 @@ public static class CoopStabilityPatches
                 _colMapGpsDataField = typeof(ColonizationMapSessionComponent).GetField("_gpsMarkersData", BindingFlags.NonPublic | BindingFlags.Instance);
 
                 _mapPatchesInstalled = true;
+            }
+
+            // 5. AnalyticsSessionComponent null-safety CrashShield (prevents ReportJetpackMovement / ReportWorldEvent NRE crash)
+            if (!_analyticsPatchesInstalled && _config.EnableCrashShield)
+            {
+                Type anaType = typeof(AnalyticsSessionComponent);
+                _analyticsWorldStartField = anaType.GetField("_worldStartEvent", BindingFlags.NonPublic | BindingFlags.Instance);
+                _analyticsManagerField = anaType.GetField("_analytics", BindingFlags.NonPublic | BindingFlags.Instance);
+                _analyticsSectorsField = anaType.GetField("_sectors", BindingFlags.NonPublic | BindingFlags.Instance);
+                _analyticsColProgField = anaType.GetField("_colonizationProgress", BindingFlags.NonPublic | BindingFlags.Instance);
+                _analyticsFastTravelField = anaType.GetField("_fastTravel", BindingFlags.NonPublic | BindingFlags.Instance);
+                _analyticsPlayersField = anaType.GetField("_players", BindingFlags.NonPublic | BindingFlags.Instance);
+                _analyticsCharLifeField = anaType.GetField("_characterLife", BindingFlags.NonPublic | BindingFlags.Instance);
+                _analyticsGenMetaMethod = anaType.GetMethod("GenerateGameMetadata", BindingFlags.NonPublic | BindingFlags.Instance);
+
+                MethodInfo? reportWorldMethod = anaType.GetMethod("ReportWorldEvent", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo? reportWorldRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourAnalyticsReportWorldEvent), BindingFlags.NonPublic | BindingFlags.Static);
+                if (reportWorldMethod != null && reportWorldRepl != null &&
+                    CoopDetour.PatchMethod(reportWorldMethod, reportWorldRepl, "AnalyticsSessionComponent.ReportWorldEvent", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+
+                _analyticsPatchesInstalled = true;
             }
         }
         catch (Exception ex)
@@ -1649,8 +1691,9 @@ public static class CoopStabilityPatches
                 return model;
             }
 
-            // Trigger throttled retry if _model is null on Client
-            if (self is ColonizationProgressClientSessionComponent clientProg)
+            // Trigger throttled retry if _model is null on Client (without overlapping an in-flight sync)
+            if (self is ColonizationProgressClientSessionComponent clientProg &&
+                Volatile.Read(ref _syncProgressInFlight) == 0)
             {
                 long now = Environment.TickCount64;
                 long prev = Interlocked.Read(ref _lastProgressRetryTicks);
@@ -1674,7 +1717,7 @@ public static class CoopStabilityPatches
         var fallback = new SectorColonizationProgressModel
         {
             State = SectorColonizationState.Unlocked,
-            Stage = stage!,
+            Stage = stage ?? _fallbackStageDef,
             ProgressValue = 0,
             ProgressMax = 1
         };
@@ -1728,6 +1771,9 @@ public static class CoopStabilityPatches
         if (self is not ColonizationProgressClientSessionComponent comp)
             return;
 
+        if (Interlocked.CompareExchange(ref _syncProgressInFlight, 1, 0) != 0)
+            return;
+
         Keen.VRage.Library.Threading.TaskCompletionSource tcs;
         try
         {
@@ -1736,31 +1782,16 @@ public static class CoopStabilityPatches
         }
         catch
         {
+            Interlocked.Exchange(ref _syncProgressInFlight, 0);
             return;
         }
 
         try
         {
-            if (_colSyncProgressMethod != null)
+            ColonizationProgressModel? result = await ColonizationProgressServerSessionComponent.SyncProgressModel(comp);
+            if (result != null)
             {
-                object arg = CreateThrowOnReplicationFail(comp);
-                var taskObj = _colSyncProgressMethod.Invoke(null, new[] { arg });
-                if (taskObj != null)
-                {
-                    // Dynamic invoke handles NetworkStory<ColonizationProgressModel> cleanly
-                    PropertyInfo? taskProp = taskObj.GetType().GetProperty("Task", BindingFlags.Public | BindingFlags.Instance);
-                    System.Threading.Tasks.Task? netTask = taskObj as System.Threading.Tasks.Task ?? taskProp?.GetValue(taskObj) as System.Threading.Tasks.Task;
-                    if (netTask != null)
-                    {
-                        await netTask;
-                        PropertyInfo? resProp = netTask.GetType().GetProperty("Result", BindingFlags.Public | BindingFlags.Instance);
-                        ColonizationProgressModel? result = resProp?.GetValue(netTask) as ColonizationProgressModel;
-                        if (result != null)
-                        {
-                            _colProgModelField?.SetValue(comp, result);
-                        }
-                    }
-                }
+                _colProgModelField?.SetValue(comp, result);
             }
         }
         catch (Exception ex)
@@ -1769,9 +1800,9 @@ public static class CoopStabilityPatches
         }
         finally
         {
+            Interlocked.Exchange(ref _syncProgressInFlight, 0);
             try
             {
-                tcs.GetType().GetMethod("TrySetResult", BindingFlags.Public | BindingFlags.Instance)?.Invoke(tcs, null);
                 if (!tcs.Task.IsCompleted)
                     tcs.SetResult();
             }
@@ -1779,15 +1810,6 @@ public static class CoopStabilityPatches
             {
             }
         }
-    }
-
-    private static object CreateThrowOnReplicationFail(ColonizationProgressSessionComponent comp)
-    {
-        Type wrapperType = typeof(Keen.VRage.Multiplayer.Replications.FailureStrategies.ThrowOnReplicationFail<>)
-            .MakeGenericType(typeof(ColonizationProgressSessionComponent));
-        ConstructorInfo? ctor = wrapperType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-            .FirstOrDefault(c => c.GetParameters().Length == 1);
-        return ctor != null ? ctor.Invoke(new object[] { comp }) : comp;
     }
 
     private static object? DetourGetPerPlayerDataCanon(object self, IntPtr canonTypeToken, IdentityId identity)
@@ -1973,6 +1995,142 @@ public static class CoopStabilityPatches
         catch (Exception ex)
         {
             RecordShieldCatch("ReconcileClientOreDetectorsAndMap", ex);
+        }
+    }
+
+    // -------------------- ANALYTICS CRASH SHIELD DETOURS --------------------
+
+    private static Vector3D? SafeGetAnalyticsPlayerPosition(AnalyticsSessionComponent self)
+    {
+        if (self == null)
+            return null;
+
+        try
+        {
+            var charLife = _analyticsCharLifeField?.GetValue(self) as CharacterLifeComponent;
+            if (charLife != null && charLife.IsAlive)
+            {
+                return charLife.Data.GetWorldTransform().Position;
+            }
+            _analyticsCharLifeField?.SetValue(self, null);
+
+            var players = _analyticsPlayersField?.GetValue(self) as ClientPlayersSessionComponent;
+            var ctrl = players?.LocalPlayerController;
+            var camEntity = ctrl?.CameraSystem?.RenderCameraEntity;
+            if (camEntity == null)
+                return null;
+
+            return camEntity.Data.GetWorldTransform().Position;
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("AnalyticsSessionComponent.CurrentPlayerPosition", ex);
+            return null;
+        }
+    }
+
+    private static void DetourAnalyticsReportWorldEvent(
+        AnalyticsSessionComponent self,
+        WorldEvent analyticsEvent,
+        bool updatePositionFromMetadata,
+        Vector3D? sectorFieldPosition,
+        (string Stage, float Progress)? sectorStageOverride,
+        bool synchronous)
+    {
+        if (self == null || analyticsEvent == null)
+            return;
+
+        try
+        {
+            if (_analyticsWorldStartField?.GetValue(self) is not WorldStartEvent worldStartEvent)
+                return;
+
+            Vector3D? curPos = SafeGetAnalyticsPlayerPosition(self);
+            if (updatePositionFromMetadata && curPos.HasValue)
+            {
+                self.UpdatePlayerPosition(curPos.Value);
+            }
+
+            EventGameMetadata metadata = (_analyticsGenMetaMethod?.Invoke(self, null) as EventGameMetadata) ?? new EventGameMetadata();
+            if (updatePositionFromMetadata)
+            {
+                analyticsEvent.ArrayPosition = metadata.ArrayPosition;
+            }
+            worldStartEvent.ArrayPosition = analyticsEvent.ArrayPosition;
+
+            Vector3D? pos = sectorFieldPosition ?? curPos;
+            if (!pos.HasValue && analyticsEvent.ArrayPosition is { Length: >= 3 } arr && (arr[0] != 0f || arr[1] != 0f || arr[2] != 0f))
+            {
+                pos = new Vector3D(arr[0], arr[1], arr[2]);
+            }
+
+            if (pos.HasValue)
+            {
+                var sectors = _analyticsSectorsField?.GetValue(self) as SectorsSessionComponent;
+                SectorComponent? sector = sectors?.TryGetSectorAt(pos.Value);
+                worldStartEvent.Sector = sector?.Name ?? string.Empty;
+
+                string fieldName = string.Empty;
+                var fastTravel = _analyticsFastTravelField?.GetValue(self) as FastTravelSessionComponent;
+                if (fastTravel != null)
+                {
+                    Vector3D p = pos.Value;
+                    var box = new OrientedBoundingBoxD(in p, new Vector3D(0.5), Quaternion.Identity);
+                    foreach (FastTravelFieldComponent field in fastTravel.Fields)
+                    {
+                        if (field != null && field.Contains(in box))
+                        {
+                            fieldName = field.Name ?? string.Empty;
+                            break;
+                        }
+                    }
+                }
+                worldStartEvent.Field = fieldName;
+
+                bool setStageFromProg = false;
+                if (sector != null)
+                {
+                    var colProg = _analyticsColProgField?.GetValue(self) as IColonizationProgress;
+                    if (colProg != null && colProg.IsReplicated)
+                    {
+                        SectorColonizationProgressModel? progressFor = colProg.GetProgressFor(colProg.GlobalOwner, sector);
+                        if (progressFor != null)
+                        {
+                            worldStartEvent.SectorStage = progressFor.Stage?.DebugNameShort ?? string.Empty;
+                            worldStartEvent.SectorProgression = progressFor.ProgressMax > 0
+                                ? (float)progressFor.ProgressValue / progressFor.ProgressMax
+                                : -1f;
+                            setStageFromProg = true;
+                        }
+                    }
+                }
+                if (!setStageFromProg)
+                {
+                    worldStartEvent.SectorStage = string.Empty;
+                    worldStartEvent.SectorProgression = -1f;
+                }
+            }
+            else
+            {
+                worldStartEvent.Sector = string.Empty;
+                worldStartEvent.Field = string.Empty;
+                worldStartEvent.SectorStage = string.Empty;
+                worldStartEvent.SectorProgression = -1f;
+            }
+
+            if (sectorStageOverride.HasValue)
+            {
+                worldStartEvent.SectorStage = sectorStageOverride.Value.Stage ?? string.Empty;
+                worldStartEvent.SectorProgression = sectorStageOverride.Value.Progress;
+            }
+
+            analyticsEvent.InjectWorldData(worldStartEvent);
+            var analyticsMgr = _analyticsManagerField?.GetValue(self) as AnalyticsManagerComponent;
+            analyticsMgr?.ReportEvent(analyticsEvent, metadata, null, synchronous);
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("AnalyticsSessionComponent.ReportWorldEvent", ex);
         }
     }
 }
