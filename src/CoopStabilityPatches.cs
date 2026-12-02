@@ -10,6 +10,7 @@ using System.Threading;
 using Keen.Game2.Client.GameSystems.Colonization;
 using Keen.Game2.Client.GameSystems.OreDetection;
 using Keen.Game2.Client.GameSystems.PlayerControl;
+using Keen.Game2.Client.RuntimeSystems;
 using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents;
 using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents.Events;
 using Keen.Game2.Client.WorldObjects.Character;
@@ -21,6 +22,7 @@ using Keen.Game2.Simulation.GameSystems.Discoveries;
 using Keen.Game2.Simulation.GameSystems.FastTravel;
 using Keen.Game2.Simulation.GameSystems.Ownership;
 using Keen.Game2.Simulation.GameSystems.Player;
+using Keen.Game2.Simulation.RuntimeSystems;
 using Keen.Game2.Simulation.WorldObjects.Characters;
 using Keen.Game2.Simulation.WorldObjects.Tools;
 using Keen.VRage.Analytics;
@@ -30,6 +32,7 @@ using Keen.VRage.Core.Game.GameSystems.OWT;
 using Keen.VRage.Core.Game.Systems;
 using Keen.VRage.Core.Platform.CrashReporting;
 using Keen.VRage.Core.Services.Data;
+using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.Core.Services.Networking;
 using Keen.VRage.DCS.Accessors;
 using Keen.VRage.DCS.Components;
@@ -73,7 +76,9 @@ public static class CoopStabilityPatches
     private static bool _mapPatchesInstalled;
     private static bool _analyticsPatchesInstalled;
     private static bool _physicsPatchesInstalled;
+    private static bool _havokPatchesInstalled;
     private static bool _floraSyncPatchInstalled;
+    private static bool _mainMenuJoinCodePatchesInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static bool _logFilterInstalled;
@@ -129,9 +134,18 @@ public static class CoopStabilityPatches
     private static FieldInfo? _analyticsCharLifeField;
     private static MethodInfo? _analyticsGenMetaMethod;
 
-    // RigidBodyComponent.Destroy CrashShield caches (prevents Disconnect/Quit DestroyBody NRE)
+    // RigidBodyComponent.Destroy & CharacterPhysicsComponent.Destroy CrashShield caches (prevents Disconnect/Quit DestroyBody NRE)
     private static FieldInfo? _rbInitializedField;
     private static FieldInfo? _rbPhysicsField;
+    private static FieldInfo? _charConstraintField;
+    private static FieldInfo? _charStateMachineField;
+
+    // MainMenuComponent.JoinViaCode safe wrapper caches (fixes uncaught async void exceptions & stale duplicate Steam lobbies)
+    private static FieldInfo? _mainMenuGameSessionsField;
+    private static FieldInfo? _mainMenuGameAppField;
+    private static FieldInfo? _mainMenuDestroyedField;
+    private static ConstructorInfo? _steamLobbyIdCtor;
+    private static int _joinViaCodeInFlight;
 
     private static FieldInfo? _ppdDataField;
     private static FieldInfo? _ppdWhenRepField;
@@ -1478,6 +1492,46 @@ public static class CoopStabilityPatches
 
                 _floraSyncPatchInstalled = true;
             }
+
+            // 8. CharacterPhysicsComponent.Destroy() CrashShield (catches inlined RigidBodyComponent.Destroy -> HavokLargeWorldManager.DestroyBody NRE on Disconnect)
+            if (!_havokPatchesInstalled && _config.EnableCrashShield)
+            {
+                Type cpType = typeof(CharacterPhysicsComponent);
+                _charConstraintField = cpType.GetField("_orientationConstraint", BindingFlags.NonPublic | BindingFlags.Instance);
+                _charStateMachineField = cpType.GetField("_stateMachine", BindingFlags.NonPublic | BindingFlags.Instance);
+
+                MethodInfo? cpDestroyMethod = cpType.GetMethod("Destroy", BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                MethodInfo? cpDestroyRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourCharacterPhysicsDestroy), BindingFlags.NonPublic | BindingFlags.Static);
+                if (cpDestroyMethod != null && cpDestroyRepl != null &&
+                    CoopDetour.PatchMethod(cpDestroyMethod, cpDestroyRepl, "CharacterPhysicsComponent.Destroy", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+
+                _havokPatchesInstalled = true;
+            }
+
+            // 9. MainMenuComponent.JoinViaCode(SessionJoinCode) CrashShield + smart live-lobby selection
+            if (!_mainMenuJoinCodePatchesInstalled && _config.EnableCrashShield)
+            {
+                Type mmType = typeof(MainMenuComponent);
+                _mainMenuGameSessionsField = mmType.GetField("_gameSessions", BindingFlags.NonPublic | BindingFlags.Instance);
+                _mainMenuGameAppField = mmType.GetField("_gameApp", BindingFlags.NonPublic | BindingFlags.Instance);
+                _mainMenuDestroyedField = mmType.GetField("_destroyed", BindingFlags.NonPublic | BindingFlags.Instance);
+
+                Type? steamLobbyIdType = Type.GetType("Keen.VRage.Steam.GameSessions.SteamLobbyID, VRage.Steam");
+                _steamLobbyIdCtor = steamLobbyIdType?.GetConstructor(new[] { typeof(CSteamID) });
+
+                MethodInfo? joinCodeMethod = mmType.GetMethod("JoinViaCode", BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo? joinCodeRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourMainMenuJoinViaCode), BindingFlags.NonPublic | BindingFlags.Static);
+                if (joinCodeMethod != null && joinCodeRepl != null &&
+                    CoopDetour.PatchMethod(joinCodeMethod, joinCodeRepl, "MainMenuComponent.JoinViaCode", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+
+                _mainMenuJoinCodePatchesInstalled = true;
+            }
         }
         catch (Exception ex)
         {
@@ -2227,5 +2281,175 @@ public static class CoopStabilityPatches
                 parallelOut.Add((entityObjectBuilder, i));
             }
         }
+    }
+
+    private static void DetourCharacterPhysicsDestroy(CharacterPhysicsComponent self)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            if (_charConstraintField?.GetValue(self) is Keen.VRage.Physics.Constraints.IPhysicsConstraint constraint)
+            {
+                try
+                {
+                    if (_rbPhysicsField?.GetValue(self) is IPhysics physicsForConstraint)
+                    {
+                        physicsForConstraint.DestroyConstraint(constraint);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    RecordShieldCatch("CharacterPhysicsComponent.Destroy (DestroyConstraint)", ex);
+                }
+                _charConstraintField.SetValue(self, null);
+            }
+
+            DetourRigidBodyDestroy(self);
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("CharacterPhysicsComponent.Destroy", ex);
+        }
+        finally
+        {
+            try
+            {
+                if (_charStateMachineField?.GetValue(self) is IDisposable stateMachine)
+                {
+                    stateMachine.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordShieldCatch("CharacterPhysicsComponent.Destroy (StateMachine.Dispose)", ex);
+            }
+        }
+    }
+
+    // -------------------- JOIN VIA CODE SAFE WRAPPER --------------------
+
+    private static void DetourMainMenuJoinViaCode(MainMenuComponent self, SessionJoinCode joinCode)
+    {
+        if (self == null)
+            return;
+
+        if (_mainMenuDestroyedField?.GetValue(self) is true)
+        {
+            _log($"[JoinCodeShield] MainMenuComponent already destroyed, ignoring join code '{joinCode}'.");
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _joinViaCodeInFlight, 1, 0) != 0)
+        {
+            _log($"[JoinCodeShield] Join via code '{joinCode}' ignored because a join attempt is already in progress.");
+            return;
+        }
+
+        _ = RunSafeJoinViaCodeAsync(self, joinCode);
+    }
+
+    private static async System.Threading.Tasks.Task RunSafeJoinViaCodeAsync(MainMenuComponent self, SessionJoinCode joinCode)
+    {
+        try
+        {
+            var gameSessions = _mainMenuGameSessionsField?.GetValue(self) as IGameSessionsService;
+            var gameApp = _mainMenuGameAppField?.GetValue(self) as IGameApp;
+            if (gameSessions == null || gameApp == null)
+            {
+                _log($"[JoinCodeShield] Missing _gameSessions or _gameApp for code '{joinCode}'.");
+                return;
+            }
+
+            string codeStr = joinCode.ToString();
+            _log($"[JoinCodeShield] Searching Steam lobby for join code '{codeStr}'...");
+
+            GameSessionID? foundSession = await gameSessions.TryFindSessionByCode(joinCode);
+            if ((object?)foundSession == null)
+            {
+                _log($"[JoinCodeShield] No lobby found matching join code '{codeStr}'.");
+                return;
+            }
+
+            GameSessionID selectedSession = SelectBestMatchingLobby(foundSession, codeStr);
+            if (_mainMenuDestroyedField?.GetValue(self) is true)
+            {
+                _log($"[JoinCodeShield] MainMenuComponent destroyed while searching for '{codeStr}', aborting join.");
+                return;
+            }
+
+            _log($"[JoinCodeShield] Connecting to {selectedSession} for code '{codeStr}'...");
+            await gameApp.LoadNetworkClientAsync(selectedSession);
+        }
+        catch (System.Threading.Tasks.TaskCanceledException)
+        {
+            _log($"[JoinCodeShield] Join via code '{joinCode}' was cancelled or rejected (handled cleanly without crash).");
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch($"MainMenuComponent.JoinViaCode({joinCode})", ex);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _joinViaCodeInFlight, 0);
+        }
+    }
+
+    private static GameSessionID SelectBestMatchingLobby(GameSessionID fallbackSession, string codeStr)
+    {
+        try
+        {
+            if (_steamLobbyIdCtor == null || !SteamAPI.IsSteamRunning())
+                return fallbackSession;
+
+            CSteamID bestLobby = CSteamID.Nil;
+            int bestScore = int.MinValue;
+
+            for (int i = 0; i < 16; i++)
+            {
+                CSteamID lobbyId = SteamMatchmaking.GetLobbyByIndex(i);
+                if (!lobbyId.IsValid() || !lobbyId.IsLobby())
+                    break;
+
+                string? lobbyCode = SteamMatchmaking.GetLobbyData(lobbyId, "code");
+                if (!string.Equals(lobbyCode, codeStr, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                int members = SteamMatchmaking.GetNumLobbyMembers(lobbyId);
+                int limit = SteamMatchmaking.GetLobbyMemberLimit(lobbyId);
+                CSteamID owner = SteamMatchmaking.GetLobbyOwner(lobbyId);
+
+                int score = 0;
+                if (owner != CSteamID.Nil)
+                    score += 1000;
+                if (members > 0)
+                    score += 500 + Math.Min(members, 32);
+                if (limit <= 0 || members < limit)
+                    score += 200;
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestLobby = lobbyId;
+                }
+            }
+
+            if (bestLobby.IsValid() && bestLobby.IsLobby())
+            {
+                string fallbackStr = fallbackSession.ToString() ?? string.Empty;
+                if (!fallbackStr.Contains(bestLobby.m_SteamID.ToString(), StringComparison.Ordinal))
+                {
+                    _log($"[JoinCodeShield] Replaced stale lobby candidate ({fallbackStr}) with live lobby {bestLobby} (score={bestScore}).");
+                    return (GameSessionID)_steamLobbyIdCtor.Invoke(new object[] { bestLobby });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log($"[JoinCodeShield] Lobby evaluation fallback: {ex.GetType().Name}: {ex.Message}");
+        }
+
+        return fallbackSession;
     }
 }
