@@ -34,9 +34,12 @@ using Keen.VRage.Core.Services.Networking;
 using Keen.VRage.DCS.Accessors;
 using Keen.VRage.DCS.Components;
 using Keen.VRage.DCS.CoreData;
+using Keen.VRage.DCS.ObjectBuilders;
+using Keen.VRage.DCS.Scenes;
 using Keen.VRage.Library.Collections;
 using Keen.VRage.Library.Diagnostics;
 using Keen.VRage.Library.Mathematics;
+using Keen.VRage.Library.Memory;
 using Keen.VRage.Library.Reflection;
 using Keen.VRage.Library.Serialization;
 using Keen.VRage.Library.Serialization.Binary.TypeModel;
@@ -45,6 +48,8 @@ using Keen.VRage.Library.UI;
 using Keen.VRage.Library.Utils;
 using Keen.VRage.Multiplayer;
 using Keen.VRage.Multiplayer.Replications;
+using Keen.VRage.Physics;
+using Keen.VRage.Physics.Components;
 using Keen.VRage.Voxels.Components;
 using Steamworks;
 
@@ -67,6 +72,8 @@ public static class CoopStabilityPatches
     private static bool _gnsPatchesInstalled;
     private static bool _mapPatchesInstalled;
     private static bool _analyticsPatchesInstalled;
+    private static bool _physicsPatchesInstalled;
+    private static bool _floraSyncPatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static bool _logFilterInstalled;
@@ -121,6 +128,10 @@ public static class CoopStabilityPatches
     private static FieldInfo? _analyticsPlayersField;
     private static FieldInfo? _analyticsCharLifeField;
     private static MethodInfo? _analyticsGenMetaMethod;
+
+    // RigidBodyComponent.Destroy CrashShield caches (prevents Disconnect/Quit DestroyBody NRE)
+    private static FieldInfo? _rbInitializedField;
+    private static FieldInfo? _rbPhysicsField;
 
     private static FieldInfo? _ppdDataField;
     private static FieldInfo? _ppdWhenRepField;
@@ -1435,6 +1446,38 @@ public static class CoopStabilityPatches
 
                 _analyticsPatchesInstalled = true;
             }
+
+            // 6. RigidBodyComponent.Destroy null/dead-entity CrashShield (fixes GameAppComponent.Disconnect NRE in HavokLargeWorldManager.DestroyBody)
+            if (!_physicsPatchesInstalled && _config.EnableCrashShield)
+            {
+                Type rbType = typeof(RigidBodyComponent);
+                _rbInitializedField = rbType.GetField("_initialized", BindingFlags.NonPublic | BindingFlags.Instance);
+                _rbPhysicsField = rbType.GetField("_physics", BindingFlags.NonPublic | BindingFlags.Instance);
+
+                MethodInfo? rbDestroyMethod = rbType.GetMethod("Destroy", BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                MethodInfo? rbDestroyRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourRigidBodyDestroy), BindingFlags.NonPublic | BindingFlags.Static);
+                if (rbDestroyMethod != null && rbDestroyRepl != null &&
+                    CoopDetour.PatchMethod(rbDestroyMethod, rbDestroyRepl, "RigidBodyComponent.Destroy", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+
+                _physicsPatchesInstalled = true;
+            }
+
+            // 7. GameEntitySerializer.SplitToSyncAndParallelParts: keep Flora entities synchronous like Voxel entities to avoid parallel bundle init crashes
+            if (!_floraSyncPatchInstalled && _config.EnableCrashShield)
+            {
+                MethodInfo? splitMethod = typeof(GameEntitySerializer).GetMethod("SplitToSyncAndParallelParts", BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo? splitRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourSplitToSyncAndParallelParts), BindingFlags.NonPublic | BindingFlags.Static);
+                if (splitMethod != null && splitRepl != null &&
+                    CoopDetour.PatchMethod(splitMethod, splitRepl, "GameEntitySerializer.SplitToSyncAndParallelParts", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+
+                _floraSyncPatchInstalled = true;
+            }
         }
         catch (Exception ex)
         {
@@ -2131,6 +2174,58 @@ public static class CoopStabilityPatches
         catch (Exception ex)
         {
             RecordShieldCatch("AnalyticsSessionComponent.ReportWorldEvent", ex);
+        }
+    }
+
+    // -------------------- PHYSICS DISCONNECT & FLORA BUNDLE DETOURS --------------------
+
+    private static void DetourRigidBodyDestroy(RigidBodyComponent self)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            if (_rbInitializedField?.GetValue(self) is true &&
+                _rbPhysicsField?.GetValue(self) is IPhysics physics)
+            {
+                Scene? scene = self.Entity?.Scene;
+                if (scene != null && !scene.IsEntityAlive(self.DEntity, Scene.EntityAliveStates.Materialized | Scene.EntityAliveStates.Dummy))
+                {
+                    RecordShieldCatch("RigidBodyComponent.Destroy (entity already removed from Scene)", null);
+                    return;
+                }
+                physics.DestroyBody(self.DEntity);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("RigidBodyComponent.Destroy", ex);
+        }
+    }
+
+    private static void DetourSplitToSyncAndParallelParts(
+        EntityBundle bundle,
+        BufferReference<(EntityObjectBuilder, int)> synchronousOut,
+        BufferReference<(EntityObjectBuilder, int)> parallelOut)
+    {
+        if (bundle == null || bundle.RootBuilders.IsEmpty)
+            return;
+
+        for (int i = 0; i < bundle.RootBuilders.Length; i++)
+        {
+            EntityObjectBuilder entityObjectBuilder = bundle.RootBuilders[i];
+            if (entityObjectBuilder == null)
+                continue;
+
+            if (entityObjectBuilder.Definition?.Types.Any(x => x.Name.Contains("Voxel") || x.Name.Contains("Flora")) == true)
+            {
+                synchronousOut.Add((entityObjectBuilder, i));
+            }
+            else
+            {
+                parallelOut.Add((entityObjectBuilder, i));
+            }
         }
     }
 }

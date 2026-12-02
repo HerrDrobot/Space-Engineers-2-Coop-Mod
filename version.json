@@ -1,11 +1,11 @@
 {
-    "version":  "2.2.1",
-    "tag":  "v2.2.1",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.2.1.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.2.1/SE2-Coop4P-Freunde-v2.2.1.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.2.1",
-    "zipSha256":  "9B0DCB0A4ED6991AA4AE38C8BDC9ED558971D3A52317F3D6AFDE919583B76231",
-    "dllSha256":  "DAF882DE119E45D5C3EDA7AAC067A55EF6ACA1C5468E20FACFD491238CBFCFCD",
-    "releaseNotes":  "SE2 Co-op Mod v2.2.1",
-    "publishedAt":  "2026-12-01T13:59:07Z"
+    "version":  "2.2.2",
+    "tag":  "v2.2.2",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.2.2.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.2.2/SE2-Coop4P-Freunde-v2.2.2.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.2.2",
+    "zipSha256":  "2E799D8496EBCB0064594C0322AAFB37BB467A05C13CE3B7C3703449D416115E",
+    "dllSha256":  "211502542C38F3F967C53945F5EE280D09C6E94E79AE6D5F3DE66227B85608A9",
+    "releaseNotes":  "SE2 Co-op Mod v2.2.2",
+    "publishedAt":  "2026-12-02T11:01:46Z"
 }
