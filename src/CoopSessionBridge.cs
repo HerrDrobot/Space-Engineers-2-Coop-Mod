@@ -59,6 +59,8 @@ internal sealed class CoopSessionBridge : IDisposable
 
 	private int _clientReconcileInFlight;
 
+	private int _clientReconcileCounter;
+
 	private int _watchdogPostPending;
 
 	private int _watchdogCounter;
@@ -147,35 +149,39 @@ internal sealed class CoopSessionBridge : IDisposable
 		if (coreScene == null)
 			return;
 
-		// 1. Client-side Hand Drill Ore Detection & ColonizationMap data reconciler (every 350ms on Client DCS)
+		// 1. Client-side Hand Drill Ore Detection, ColonizationMap, and Toolbar reconciler (~1s cadence on Client DCS)
 		try
 		{
 			Entity? gameClient = coreScene.GameClient;
 			if (gameClient != null)
 			{
-				WorldSessionComponent? clientWorld = gameClient.TryGet<WorldSessionComponent>();
-				Session? clientSession = clientWorld?.OwnedSession;
-				Scene? clientScene = clientWorld?.Scene;
-				if (clientSession != null && clientScene != null && !clientSession.IsUnloading &&
-					Interlocked.CompareExchange(ref _clientReconcileInFlight, 1, 0) == 0)
+				if ((Interlocked.Increment(ref _clientReconcileCounter) % 3) == 0)
 				{
-					clientScene.MoveToDCS<TransformsFinalized>().OnCompleted(() =>
+					WorldSessionComponent? clientWorld = gameClient.TryGet<WorldSessionComponent>();
+					Session? clientSession = clientWorld?.OwnedSession;
+					Scene? clientScene = clientWorld?.Scene;
+					if (clientSession != null && clientScene != null && !clientSession.IsUnloading &&
+						Interlocked.CompareExchange(ref _clientReconcileInFlight, 1, 0) == 0)
 					{
-						try
+						clientScene.MoveToDCS<TransformsFinalized>().OnCompleted(() =>
 						{
-							if (Volatile.Read(in _maintenanceDisposed) == 0 && !clientSession.IsUnloading)
+							try
 							{
-								CoopStabilityPatches.ReconcileClientOreDetectorsAndMap(clientSession, _log);
+								if (Volatile.Read(in _maintenanceDisposed) == 0 && !clientSession.IsUnloading)
+								{
+									CoopStabilityPatches.ReconcileClientOreDetectorsAndMap(clientSession, _log);
+									CoopStabilityPatches.EnsureClientToolbarSynced(clientSession, _log);
+								}
 							}
-						}
-						catch
-						{
-						}
-						finally
-						{
-							Interlocked.Exchange(ref _clientReconcileInFlight, 0);
-						}
-					});
+							catch
+							{
+							}
+							finally
+							{
+								Interlocked.Exchange(ref _clientReconcileInFlight, 0);
+							}
+						});
+					}
 				}
 			}
 			else

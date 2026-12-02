@@ -37,11 +37,15 @@ public sealed class CoopConfig
 
     public bool ShowFriendMarkers { get; set; } = true;
 
-    public int FriendMarkerIntervalMs { get; set; } = 350;
+    public int FriendMarkerIntervalMs { get; set; } = 600;
 
     public bool EnableCrashShield { get; set; } = true;
 
     public bool FixExitCrashes { get; set; } = true;
+
+    public bool EnableMotionInterpolation { get; set; } = true;
+
+    public bool SuppressPairingLogSpam { get; set; } = true;
 
     public bool AutoExportDesktopReportOnExit { get; set; } = false;
 

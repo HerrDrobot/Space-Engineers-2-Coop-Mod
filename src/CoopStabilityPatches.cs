@@ -1,7 +1,9 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -13,6 +15,7 @@ using Keen.Game2.Client.GameSystems.PlayerControl;
 using Keen.Game2.Client.RuntimeSystems;
 using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents;
 using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents.Events;
+using Keen.Game2.Client.UI.HUD.Toolbar.ToolbarState;
 using Keen.Game2.Client.WorldObjects.Character;
 using Keen.Game2.Client.WorldObjects.ColonizationMap;
 using Keen.Game2.Client.WorldObjects.Tools.Voxels;
@@ -22,6 +25,7 @@ using Keen.Game2.Simulation.GameSystems.Discoveries;
 using Keen.Game2.Simulation.GameSystems.FastTravel;
 using Keen.Game2.Simulation.GameSystems.Ownership;
 using Keen.Game2.Simulation.GameSystems.Player;
+using Keen.Game2.Simulation.GameSystems.Toolbars;
 using Keen.Game2.Simulation.RuntimeSystems;
 using Keen.Game2.Simulation.WorldObjects.Characters;
 using Keen.Game2.Simulation.WorldObjects.Tools;
@@ -45,12 +49,14 @@ using Keen.VRage.Library.Mathematics;
 using Keen.VRage.Library.Memory;
 using Keen.VRage.Library.Reflection;
 using Keen.VRage.Library.Serialization;
+using Keen.VRage.Library.Serialization.Binary;
 using Keen.VRage.Library.Serialization.Binary.TypeModel;
 using Keen.VRage.Library.Threading;
 using Keen.VRage.Library.UI;
 using Keen.VRage.Library.Utils;
 using Keen.VRage.Multiplayer;
 using Keen.VRage.Multiplayer.Replications;
+using Keen.VRage.Multiplayer.Sessions;
 using Keen.VRage.Physics;
 using Keen.VRage.Physics.Components;
 using Keen.VRage.Voxels.Components;
@@ -79,6 +85,7 @@ public static class CoopStabilityPatches
     private static bool _havokPatchesInstalled;
     private static bool _floraSyncPatchInstalled;
     private static bool _mainMenuJoinCodePatchesInstalled;
+    private static bool _toolbarAndTransportPatchesInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static bool _logFilterInstalled;
@@ -149,10 +156,53 @@ public static class CoopStabilityPatches
 
     private static FieldInfo? _ppdDataField;
     private static FieldInfo? _ppdWhenRepField;
+    private static PropertyInfo? _ppdDataListProp;
     private static FieldInfo? _ppdDataListField;
+    private static PropertyInfo? _ppdEntryIdProp;
     private static FieldInfo? _ppdEntryIdField;
+    private static PropertyInfo? _ppdEntryMapProp;
     private static FieldInfo? _ppdEntryMapField;
+    private static PropertyInfo? _ppdEntryDataProp;
+    private static FieldInfo? _ppdEntryDataField;
     private static readonly Dictionary<Type, Func<object, IdentityId, object?>> _typedPerPlayerDispatch = new();
+
+    // Server & Client PlayerToolbar caches (first-join toolbar population + resync)
+    private static Action<object, Type, IdentityId>? _ppdSrvGetPerIdentityData;
+    private static PropertyInfo? _sessionCompSessionProp;
+    private static FieldInfo? _tbSrvConfigField;
+    private static FieldInfo? _tbSrvPpdField;
+    private static MethodInfo? _tbSrvRemoveLockedMethod;
+    private static FieldInfo? _tbCliDataField;
+    private static FieldInfo? _tbCliTilesField;
+    private static MethodInfo? _tbCliSyncTilesMethod;
+    private static readonly ConditionalWeakTable<object, object> _hookedToolbarDataObjs = new();
+
+    // OutOfProcessPeerTransport pairing-spam suppression & unreplicated-signal pre-filter caches
+    private static Type? _oopServerTransportType;
+    private static Func<object, object, bool>? _oopServerIsReplicatedFunc;
+    private static PropertyInfo? _oopSessionCompProp;
+    private static FieldInfo? _oopSessionCompField;
+    private static FieldInfo? _oopNetIdMapperField;
+    private static Func<object, object, bool>? _mapperHasIdOrRetiredFunc;
+    private static FieldInfo? _oopPipelineField;
+    private static MethodInfo? _oopGetOutboundFrameMethod;
+    private static FieldInfo? _oopFrameSignalsField;
+    private static FieldInfo? _recSignalArgsField;
+    private static FieldInfo? _recArgObjField;
+    private static FieldInfo? _recArgEntityWrapField;
+    private static FieldInfo? _entityWrapEntityField;
+    private static Action<object, object>? _oopEnqueueSignalAction;
+    private static Func<object, IPeerToPeerSession?>? _oopCompGetCommFunc;
+    private static Action<object>? _oopCompOverrideReplayAction;
+    private static Func<object, GameServiceUser, object?>? _oopCompTryGetTransportFunc;
+    private static Func<object, Stream, SerializationContext>? _oopCreateDeserializeCtxFunc;
+    private static Action<object, object>? _oopDispatchChunkAction;
+    private static long _suppressedPairingErrorsCount;
+    private static long _lastPairingSummaryTicks;
+    private static long _filteredServerSignalsCount;
+    private static long _lastFilteredSignalSummaryTicks;
+    [ThreadStatic]
+    private static List<object>? _oopDecodedChunksScratch;
 
     // OreDetection & MapClient caches
     private static FieldInfo? _oreDetLocalCharField;
@@ -1402,21 +1452,40 @@ public static class CoopStabilityPatches
                 }
 
                 // 4. InProcessPerPlayerDataClientSessionComponent.GetPerPlayerData<T>(IdentityId)
+                // NOTE: ClientVisibleData.Data and ClientVisiblePerPlayerData.{IdentityId,DataByType,Data} are PROPERTIES (not fields)!
                 Type ppdCliType = typeof(InProcessPerPlayerDataClientSessionComponent);
                 _ppdDataField = ppdCliType.GetField("_data", BindingFlags.NonPublic | BindingFlags.Instance);
                 _ppdWhenRepField = ppdCliType.GetField("_whenReplicated", BindingFlags.NonPublic | BindingFlags.Instance);
                 if (_ppdDataField != null)
                 {
                     Type cvdType = _ppdDataField.FieldType;
-                    _ppdDataListField = cvdType.GetField("Data", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                                        ?? cvdType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).FirstOrDefault(f => f.FieldType.IsGenericType);
-                    if (_ppdDataListField != null && _ppdDataListField.FieldType.IsGenericType)
+                    const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    _ppdDataListProp = cvdType.GetProperty("Data", anyInst);
+                    _ppdDataListField = cvdType.GetField("Data", anyInst)
+                                        ?? cvdType.GetFields(anyInst).FirstOrDefault(f => f.FieldType.IsGenericType);
+
+                    Type? elemType = null;
+                    Type? listType = _ppdDataListProp?.PropertyType ?? _ppdDataListField?.FieldType;
+                    if (listType != null && listType.IsGenericType)
                     {
-                        Type elemType = _ppdDataListField.FieldType.GetGenericArguments()[0];
-                        _ppdEntryIdField = elemType.GetField("IdentityId", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        _ppdEntryMapField = elemType.GetField("DataByType", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        elemType = listType.GetGenericArguments()[0];
+                    }
+
+                    if (elemType != null)
+                    {
+                        _ppdEntryIdProp = elemType.GetProperty("IdentityId", anyInst);
+                        _ppdEntryIdField = elemType.GetField("IdentityId", anyInst);
+                        _ppdEntryMapProp = elemType.GetProperty("DataByType", anyInst);
+                        _ppdEntryMapField = elemType.GetField("DataByType", anyInst);
+                        _ppdEntryDataProp = elemType.GetProperty("Data", anyInst);
+                        _ppdEntryDataField = elemType.GetField("Data", anyInst);
                     }
                 }
+
+                Type tbCliType = typeof(PlayerToolbarStateSessionComponent);
+                _tbCliDataField = tbCliType.GetField("_data", BindingFlags.NonPublic | BindingFlags.Instance);
+                _tbCliTilesField = tbCliType.GetField("_tiles", BindingFlags.NonPublic | BindingFlags.Instance);
+                _tbCliSyncTilesMethod = tbCliType.GetMethod("SyncTiles", BindingFlags.NonPublic | BindingFlags.Instance);
 
                 MethodInfo? getPpdOpen = ppdCliType.GetMethod("GetPerPlayerData", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(IdentityId) }, null);
                 MethodInfo? getPpdRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourGetPerPlayerDataCanon), BindingFlags.NonPublic | BindingFlags.Static);
@@ -1531,6 +1600,13 @@ public static class CoopStabilityPatches
                 }
 
                 _mainMenuJoinCodePatchesInstalled = true;
+            }
+
+            // 10-12. First-join DefaultToolbar initialization, smooth motion interpolation & OOP transport pairing-spam / pre-filter
+            if (!_toolbarAndTransportPatchesInstalled)
+            {
+                InstallToolbarMotionAndTransportDetours();
+                _toolbarAndTransportPatchesInstalled = true;
             }
         }
         catch (Exception ex)
@@ -1936,22 +2012,34 @@ public static class CoopStabilityPatches
         }
     }
 
-    private static object? LookupOrFallbackPerPlayerData(object self, Type dataType, IdentityId identity)
+    private static object? LookupRealPerPlayerData(object self, Type dataType, IdentityId identity)
     {
         try
         {
             object? dataObj = _ppdDataField?.GetValue(self);
-            if (dataObj != null && _ppdDataListField?.GetValue(dataObj) is IEnumerable list)
+            object? listObj = dataObj == null ? null : (_ppdDataListProp?.GetValue(dataObj) ?? _ppdDataListField?.GetValue(dataObj));
+            if (listObj is IEnumerable list)
             {
                 foreach (object entry in list)
                 {
                     if (entry == null) continue;
-                    object? idVal = _ppdEntryIdField?.GetValue(entry);
+                    object? idVal = _ppdEntryIdProp?.GetValue(entry) ?? _ppdEntryIdField?.GetValue(entry);
                     if (idVal is IdentityId entryId && (long)entryId == (long)identity)
                     {
-                        if (_ppdEntryMapField?.GetValue(entry) is IDictionary map && map.Contains(dataType))
+                        object? mapObj = _ppdEntryMapProp?.GetValue(entry) ?? _ppdEntryMapField?.GetValue(entry);
+                        if (mapObj is IDictionary map && map.Contains(dataType))
                         {
                             return map[dataType];
+                        }
+
+                        object? itemsObj = _ppdEntryDataProp?.GetValue(entry) ?? _ppdEntryDataField?.GetValue(entry);
+                        if (itemsObj is IEnumerable items)
+                        {
+                            foreach (object item in items)
+                            {
+                                if (item != null && dataType.IsInstanceOfType(item))
+                                    return item;
+                            }
                         }
                         break;
                     }
@@ -1962,6 +2050,15 @@ public static class CoopStabilityPatches
         {
             RecordShieldCatch("LookupOrFallbackPerPlayerData", ex);
         }
+
+        return null;
+    }
+
+    private static object? LookupOrFallbackPerPlayerData(object self, Type dataType, IdentityId identity)
+    {
+        object? real = LookupRealPerPlayerData(self, dataType, identity);
+        if (real != null)
+            return real;
 
         lock (_fallbackPerPlayerData)
         {
@@ -2451,5 +2548,661 @@ public static class CoopStabilityPatches
         }
 
         return fallbackSession;
+    }
+
+    // -------------------- v2.2.4 TOOLBAR, INTERPOLATION & OOP TRANSPORT DETOURS --------------------
+
+    private static void InstallToolbarMotionAndTransportDetours()
+    {
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+        // Motion interpolation & 1-frame send cadence (eliminates jerky quantized player movement)
+        try
+        {
+            if (_config.EnableMotionInterpolation)
+            {
+                if (!MotionInterpolationSettings.Instance.Interpolate)
+                {
+                    MotionInterpolationSettings.Instance.Interpolate = true;
+                }
+                _log($"[SyncBoost] MotionInterpolation={MotionInterpolationSettings.Instance.Interpolate}, SendIntervalFrames={ConstantDataSendFrequencyProvider.Instance.IntervalFrames}.");
+            }
+        }
+        catch (Exception ex)
+        {
+            _log("[SyncBoost] Warning configuring motion interpolation: " + ex.Message);
+        }
+
+        // 10. Server-side InProcessPerPlayerDataSessionComponent.CreateData(Type[], IdentityId)
+        // Populates DefaultToolbar for newly joined co-op players (vanilla PlayerToolbarServerSessionComponent.Init only runs on session start).
+        try
+        {
+            Type srvPpdType = typeof(InProcessPerPlayerDataSessionComponent);
+            _sessionCompSessionProp = typeof(SessionComponent).GetProperty("Session", anyInst);
+            MethodInfo? getPerIdMethod = srvPpdType.GetMethod("GetPerIdentityData", anyInst);
+            MethodInfo? createDataMethod = srvPpdType.GetMethod("CreateData", anyInst);
+            MethodInfo? createDataRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourServerCreateData), anyStatic);
+
+            Type tbSrvType = typeof(PlayerToolbarServerSessionComponent);
+            _tbSrvConfigField = tbSrvType.GetField("_config", anyInst);
+            _tbSrvPpdField = tbSrvType.GetField("_perPlayerData", anyInst);
+            _tbSrvRemoveLockedMethod = tbSrvType.GetMethod("RemoveLockedTilesImpl", anyInst);
+
+            if (getPerIdMethod != null && createDataMethod != null && createDataRepl != null)
+            {
+                var dm = new DynamicMethod(
+                    "SE2Coop_SrvGetPerIdentityData",
+                    typeof(void),
+                    new[] { typeof(object), typeof(Type), typeof(IdentityId) },
+                    srvPpdType.Module,
+                    skipVisibility: true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Castclass, srvPpdType);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldarg_2);
+                il.Emit(OpCodes.Call, getPerIdMethod);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ret);
+                _ppdSrvGetPerIdentityData = (Action<object, Type, IdentityId>)dm.CreateDelegate(typeof(Action<object, Type, IdentityId>));
+
+                if (CoopDetour.PatchMethod(createDataMethod, createDataRepl, "InProcessPerPlayerDataSessionComponent.CreateData", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log("[PATCH-ERR] Server CreateData toolbar detour setup failed: " + ex.Message);
+        }
+
+        // 11 & 12. OutOfProcessPeerTransport signal pre-filter & pairing-exception log suppression
+        try
+        {
+            Assembly mpAsm = typeof(MotionInterpolationSettings).Assembly;
+            Type? oopCompType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.OutOfProcessPeerTransportSessionComponent");
+            Type? oopType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.OutOfProcessPeerTransport");
+            _oopServerTransportType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.Server.OutOfProcessServerPeerTransport");
+            Type? mapperType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.NetworkIdMapper");
+
+            if (oopCompType != null && oopType != null && mapperType != null)
+            {
+                // Pre-filter caches (FilterAndSendCommandBuffer)
+                _oopSessionCompProp = oopType.GetProperty("SessionComponent", anyInst);
+                _oopSessionCompField = oopType.GetField("SessionComponent", anyInst);
+                _oopNetIdMapperField = oopCompType.GetField("NetworkIdMapper", anyInst);
+                _oopPipelineField = oopType.GetField("_pipeline", anyInst);
+                _oopGetOutboundFrameMethod = _oopPipelineField?.FieldType.GetMethod("GetOutboundFrame", anyInst);
+                Type? frameRecType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.OutOfProcessFrameRecording");
+                Type? recSigType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.RecordedSignal");
+                Type? recArgType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.RecorderArg");
+                Type? entityWrapType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.EntityWrapperHack");
+                _oopFrameSignalsField = frameRecType?.GetField("Signals", anyInst);
+                _recSignalArgsField = recSigType?.GetField("Arguments", anyInst);
+                _recArgObjField = recArgType?.GetField("ObjectArg", anyInst);
+                _recArgEntityWrapField = recArgType?.GetField("EntityWrapperHack", anyInst);
+                _entityWrapEntityField = entityWrapType?.GetField("Entity", anyInst);
+
+                MethodInfo? enqueueSignalMethod = oopType.GetMethod("EnqueueSignal", anyInst);
+                if (enqueueSignalMethod != null && recSigType != null)
+                {
+                    var dm = new DynamicMethod(
+                        "SE2Coop_OopEnqueueSignal",
+                        typeof(void),
+                        new[] { typeof(object), typeof(object) },
+                        oopType.Module,
+                        skipVisibility: true);
+                    ILGenerator il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, oopType);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Unbox_Any, recSigType);
+                    il.Emit(OpCodes.Call, enqueueSignalMethod);
+                    il.Emit(OpCodes.Ret);
+                    _oopEnqueueSignalAction = (Action<object, object>)dm.CreateDelegate(typeof(Action<object, object>));
+                }
+
+                MethodInfo? srvIsRep = _oopServerTransportType?.GetMethod("IsReplicated", anyInst);
+                if (srvIsRep != null && _oopServerTransportType != null)
+                {
+                    var dm = new DynamicMethod(
+                        "SE2Coop_SrvIsReplicated",
+                        typeof(bool),
+                        new[] { typeof(object), typeof(object) },
+                        _oopServerTransportType.Module,
+                        skipVisibility: true);
+                    ILGenerator il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, _oopServerTransportType);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Call, srvIsRep);
+                    il.Emit(OpCodes.Ret);
+                    _oopServerIsReplicatedFunc = (Func<object, object, bool>)dm.CreateDelegate(typeof(Func<object, object, bool>));
+                }
+
+                MethodInfo? mapperTryGetId = mapperType.GetMethod("TryGetId", anyInst);
+                MethodInfo? mapperTryGetRet = mapperType.GetMethod("TryGetRetiredId", anyInst);
+                if (mapperTryGetId != null && mapperTryGetRet != null)
+                {
+                    Type nullableNetId = mapperTryGetId.ReturnType;
+                    MethodInfo? hasValGetter = nullableNetId.GetProperty("HasValue")?.GetGetMethod();
+                    if (hasValGetter != null)
+                    {
+                        var dm = new DynamicMethod(
+                            "SE2Coop_MapperHasIdOrRetired",
+                            typeof(bool),
+                            new[] { typeof(object), typeof(object) },
+                            mapperType.Module,
+                            skipVisibility: true);
+                        ILGenerator il = dm.GetILGenerator();
+                        LocalBuilder loc = il.DeclareLocal(nullableNetId);
+                        Label retTrue = il.DefineLabel();
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Castclass, mapperType);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.Emit(OpCodes.Callvirt, mapperTryGetId);
+                        il.Emit(OpCodes.Stloc, loc);
+                        il.Emit(OpCodes.Ldloca, loc);
+                        il.Emit(OpCodes.Call, hasValGetter);
+                        il.Emit(OpCodes.Brtrue_S, retTrue);
+
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Castclass, mapperType);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.Emit(OpCodes.Callvirt, mapperTryGetRet);
+                        il.Emit(OpCodes.Stloc, loc);
+                        il.Emit(OpCodes.Ldloca, loc);
+                        il.Emit(OpCodes.Call, hasValGetter);
+                        il.Emit(OpCodes.Ret);
+
+                        il.MarkLabel(retTrue);
+                        il.Emit(OpCodes.Ldc_I4_1);
+                        il.Emit(OpCodes.Ret);
+                        _mapperHasIdOrRetiredFunc = (Func<object, object, bool>)dm.CreateDelegate(typeof(Func<object, object, bool>));
+                    }
+                }
+
+                MethodInfo? filterMethod = oopType.GetMethod("FilterAndSendCommandBuffer", anyInst);
+                MethodInfo? filterRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourFilterAndSendCommandBuffer), anyStatic);
+                if (filterMethod != null && filterRepl != null && _oopPipelineField != null && _oopGetOutboundFrameMethod != null &&
+                    _oopFrameSignalsField != null && _oopEnqueueSignalAction != null &&
+                    CoopDetour.PatchMethod(filterMethod, filterRepl, "OutOfProcessPeerTransport.FilterAndSendCommandBuffer", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+
+                // Inbound ProcessFromRemote caches (suppresses 23,758 NoMatchingLocalPairingException stack-trace stalls)
+                MethodInfo? commGetter = oopCompType.GetProperty("Communication", anyInst)?.GetGetMethod(true);
+                FieldInfo? rootReplayField = oopCompType.GetField("_rootReplayContext", anyInst);
+                FieldInfo? replayField = oopCompType.GetField("_replayContext", anyInst);
+                MethodInfo? overrideMethod = replayField?.FieldType.GetMethod("OverrideHandlers", anyInst);
+                FieldInfo? transportsField = oopCompType.GetField("_transports", anyInst);
+                FieldInfo? ctxField = oopType.GetField("_context", anyInst);
+                MethodInfo? buildCtxMethod = oopType.GetMethod("BuildContexts", anyInst);
+                Type? iRepMsgType = oopType.GetNestedType("IReplicationMessage", BindingFlags.NonPublic | BindingFlags.Public);
+                Type? dataBatchType = oopType.GetNestedType("OutOfProcessDataBatch", BindingFlags.NonPublic | BindingFlags.Public);
+                Type? sampledBatchType = oopType.GetNestedType("SampledDataBatch", BindingFlags.NonPublic | BindingFlags.Public);
+                Type? iStoryType = mpAsm.GetType("Keen.VRage.Multiplayer.NetworkStories.IStoryData");
+                MethodInfo? procRepMsg = oopType.GetMethod("ProcessReplicationMessage", anyInst);
+                MethodInfo? procStory = oopType.GetMethod("ProcessStory", anyInst);
+                MethodInfo? procSig = oopType.GetMethod("ProcessRecordedSignal", anyInst);
+                MethodInfo? procData = oopType.GetMethod("ProcessIncomingData", anyInst);
+                MethodInfo? procSampled = oopType.GetMethod("ProcessIncomingSampledData", anyInst);
+
+                if (commGetter != null && rootReplayField != null && replayField != null && overrideMethod != null && transportsField != null &&
+                    ctxField != null && buildCtxMethod != null &&
+                    iRepMsgType != null && iStoryType != null && recSigType != null && dataBatchType != null && sampledBatchType != null &&
+                    procRepMsg != null && procStory != null && procSig != null && procData != null && procSampled != null)
+                {
+                    // 1) Communication getter
+                    var dmComm = new DynamicMethod("SE2Coop_OopGetComm", typeof(IPeerToPeerSession), new[] { typeof(object) }, oopCompType.Module, true);
+                    ILGenerator ilComm = dmComm.GetILGenerator();
+                    ilComm.Emit(OpCodes.Ldarg_0);
+                    ilComm.Emit(OpCodes.Castclass, oopCompType);
+                    ilComm.Emit(OpCodes.Callvirt, commGetter);
+                    ilComm.Emit(OpCodes.Ret);
+                    _oopCompGetCommFunc = (Func<object, IPeerToPeerSession?>)dmComm.CreateDelegate(typeof(Func<object, IPeerToPeerSession?>));
+
+                    // 2) OverrideHandlers helper
+                    var dmOvr = new DynamicMethod("SE2Coop_OopOverrideReplay", typeof(void), new[] { typeof(object) }, oopCompType.Module, true);
+                    ILGenerator ilOvr = dmOvr.GetILGenerator();
+                    Label doneOvr = ilOvr.DefineLabel();
+                    LocalBuilder rootLoc = ilOvr.DeclareLocal(rootReplayField.FieldType);
+                    ilOvr.Emit(OpCodes.Ldarg_0);
+                    ilOvr.Emit(OpCodes.Castclass, oopCompType);
+                    ilOvr.Emit(OpCodes.Ldfld, rootReplayField);
+                    ilOvr.Emit(OpCodes.Stloc, rootLoc);
+                    ilOvr.Emit(OpCodes.Ldloc, rootLoc);
+                    ilOvr.Emit(OpCodes.Brfalse_S, doneOvr);
+                    ilOvr.Emit(OpCodes.Ldarg_0);
+                    ilOvr.Emit(OpCodes.Castclass, oopCompType);
+                    ilOvr.Emit(OpCodes.Ldfld, replayField);
+                    ilOvr.Emit(OpCodes.Ldloc, rootLoc);
+                    ilOvr.Emit(OpCodes.Callvirt, overrideMethod);
+                    ilOvr.MarkLabel(doneOvr);
+                    ilOvr.Emit(OpCodes.Ret);
+                    _oopCompOverrideReplayAction = (Action<object>)dmOvr.CreateDelegate(typeof(Action<object>));
+
+                    // 3) _transports.TryGetValue helper
+                    MethodInfo? tryGetValMethod = transportsField.FieldType.GetMethod("TryGetValue", BindingFlags.Public | BindingFlags.Instance);
+                    if (tryGetValMethod != null)
+                    {
+                        var dmTr = new DynamicMethod("SE2Coop_OopTryGetTransport", typeof(object), new[] { typeof(object), typeof(GameServiceUser) }, oopCompType.Module, true);
+                        ILGenerator ilTr = dmTr.GetILGenerator();
+                        LocalBuilder outLoc = ilTr.DeclareLocal(oopType);
+                        Label miss = ilTr.DefineLabel();
+                        ilTr.Emit(OpCodes.Ldarg_0);
+                        ilTr.Emit(OpCodes.Castclass, oopCompType);
+                        ilTr.Emit(OpCodes.Ldfld, transportsField);
+                        ilTr.Emit(OpCodes.Ldarg_1);
+                        ilTr.Emit(OpCodes.Ldloca, outLoc);
+                        ilTr.Emit(OpCodes.Callvirt, tryGetValMethod);
+                        ilTr.Emit(OpCodes.Brfalse_S, miss);
+                        ilTr.Emit(OpCodes.Ldloc, outLoc);
+                        ilTr.Emit(OpCodes.Ret);
+                        ilTr.MarkLabel(miss);
+                        ilTr.Emit(OpCodes.Ldnull);
+                        ilTr.Emit(OpCodes.Ret);
+                        _oopCompTryGetTransportFunc = (Func<object, GameServiceUser, object?>)dmTr.CreateDelegate(typeof(Func<object, GameServiceUser, object?>));
+                    }
+
+                    // 4) SerializationContext builder helper
+                    ConstructorInfo? serCtxCtor = typeof(SerializationContext).GetConstructor(
+                        new[] { typeof(Stream), typeof(string), typeof(ServiceLocatorContext.Builder) });
+                    if (serCtxCtor != null)
+                    {
+                        var dmCtx = new DynamicMethod("SE2Coop_OopCreateSerCtx", typeof(SerializationContext), new[] { typeof(object), typeof(Stream) }, oopType.Module, true);
+                        ILGenerator ilCtx = dmCtx.GetILGenerator();
+                        ilCtx.Emit(OpCodes.Ldarg_1);
+                        ilCtx.Emit(OpCodes.Ldstr, "OOP Peer Transport Deserialize");
+                        ilCtx.Emit(OpCodes.Ldarg_0);
+                        ilCtx.Emit(OpCodes.Castclass, oopType);
+                        ilCtx.Emit(OpCodes.Dup);
+                        ilCtx.Emit(OpCodes.Ldfld, ctxField);
+                        ilCtx.Emit(OpCodes.Call, buildCtxMethod);
+                        ilCtx.Emit(OpCodes.Newobj, serCtxCtor);
+                        ilCtx.Emit(OpCodes.Ret);
+                        _oopCreateDeserializeCtxFunc = (Func<object, Stream, SerializationContext>)dmCtx.CreateDelegate(typeof(Func<object, Stream, SerializationContext>));
+                    }
+
+                    // 5) Chunk dispatcher helper
+                    var dmDisp = new DynamicMethod("SE2Coop_OopDispatchChunk", typeof(void), new[] { typeof(object), typeof(object) }, oopType.Module, true);
+                    ILGenerator ilD = dmDisp.GetILGenerator();
+                    Label checkStory = ilD.DefineLabel();
+                    Label checkSig = ilD.DefineLabel();
+                    Label checkData = ilD.DefineLabel();
+                    Label checkSampled = ilD.DefineLabel();
+                    Label retD = ilD.DefineLabel();
+
+                    ilD.Emit(OpCodes.Ldarg_1);
+                    ilD.Emit(OpCodes.Isinst, iRepMsgType);
+                    ilD.Emit(OpCodes.Dup);
+                    ilD.Emit(OpCodes.Brfalse_S, checkStory);
+                    LocalBuilder locRep = ilD.DeclareLocal(iRepMsgType);
+                    ilD.Emit(OpCodes.Stloc, locRep);
+                    ilD.Emit(OpCodes.Ldarg_0);
+                    ilD.Emit(OpCodes.Castclass, oopType);
+                    ilD.Emit(OpCodes.Ldloc, locRep);
+                    ilD.Emit(procRepMsg.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, procRepMsg);
+                    ilD.Emit(OpCodes.Ret);
+
+                    ilD.MarkLabel(checkStory);
+                    ilD.Emit(OpCodes.Pop);
+                    ilD.Emit(OpCodes.Ldarg_1);
+                    ilD.Emit(OpCodes.Isinst, iStoryType);
+                    ilD.Emit(OpCodes.Dup);
+                    ilD.Emit(OpCodes.Brfalse_S, checkSig);
+                    LocalBuilder locStory = ilD.DeclareLocal(iStoryType);
+                    ilD.Emit(OpCodes.Stloc, locStory);
+                    ilD.Emit(OpCodes.Ldarg_0);
+                    ilD.Emit(OpCodes.Castclass, oopType);
+                    ilD.Emit(OpCodes.Ldloc, locStory);
+                    ilD.Emit(procStory.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, procStory);
+                    ilD.Emit(OpCodes.Ret);
+
+                    ilD.MarkLabel(checkSig);
+                    ilD.Emit(OpCodes.Pop);
+                    ilD.Emit(OpCodes.Ldarg_1);
+                    ilD.Emit(OpCodes.Isinst, recSigType);
+                    ilD.Emit(OpCodes.Brfalse_S, checkData);
+                    ilD.Emit(OpCodes.Ldarg_0);
+                    ilD.Emit(OpCodes.Castclass, oopType);
+                    ilD.Emit(OpCodes.Ldarg_1);
+                    ilD.Emit(OpCodes.Unbox_Any, recSigType);
+                    ilD.Emit(procSig.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, procSig);
+                    ilD.Emit(OpCodes.Ret);
+
+                    ilD.MarkLabel(checkData);
+                    ilD.Emit(OpCodes.Ldarg_1);
+                    ilD.Emit(OpCodes.Isinst, dataBatchType);
+                    ilD.Emit(OpCodes.Dup);
+                    ilD.Emit(OpCodes.Brfalse_S, checkSampled);
+                    LocalBuilder locData = ilD.DeclareLocal(dataBatchType);
+                    ilD.Emit(OpCodes.Stloc, locData);
+                    ilD.Emit(OpCodes.Ldarg_0);
+                    ilD.Emit(OpCodes.Castclass, oopType);
+                    ilD.Emit(OpCodes.Ldloc, locData);
+                    ilD.Emit(procData.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, procData);
+                    ilD.Emit(OpCodes.Ret);
+
+                    ilD.MarkLabel(checkSampled);
+                    ilD.Emit(OpCodes.Pop);
+                    ilD.Emit(OpCodes.Ldarg_1);
+                    ilD.Emit(OpCodes.Isinst, sampledBatchType);
+                    ilD.Emit(OpCodes.Dup);
+                    ilD.Emit(OpCodes.Brfalse_S, retD);
+                    LocalBuilder locSamp = ilD.DeclareLocal(sampledBatchType);
+                    ilD.Emit(OpCodes.Stloc, locSamp);
+                    ilD.Emit(OpCodes.Ldarg_0);
+                    ilD.Emit(OpCodes.Castclass, oopType);
+                    ilD.Emit(OpCodes.Ldloc, locSamp);
+                    ilD.Emit(procSampled.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, procSampled);
+                    ilD.Emit(OpCodes.Ret);
+
+                    ilD.MarkLabel(retD);
+                    ilD.Emit(OpCodes.Pop);
+                    ilD.Emit(OpCodes.Ret);
+                    _oopDispatchChunkAction = (Action<object, object>)dmDisp.CreateDelegate(typeof(Action<object, object>));
+
+                    MethodInfo? procFromRemMethod = oopCompType.GetMethod("ProcessFromRemote", anyInst);
+                    MethodInfo? procFromRemRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourOopProcessFromRemote), anyStatic);
+                    if (_oopCompTryGetTransportFunc != null && _oopCreateDeserializeCtxFunc != null &&
+                        procFromRemMethod != null && procFromRemRepl != null &&
+                        CoopDetour.PatchMethod(procFromRemMethod, procFromRemRepl, "OutOfProcessPeerTransportSessionComponent.ProcessFromRemote", _log))
+                    {
+                        RuntimePatchesApplied++;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _log("[PATCH-ERR] OutOfProcess transport detour setup failed: " + ex.Message);
+        }
+    }
+
+    private static void DetourServerCreateData(object self, Type[]? dataTypes, IdentityId identity)
+    {
+        if (self == null || dataTypes == null)
+            return;
+
+        if (_ppdSrvGetPerIdentityData != null)
+        {
+            for (int i = 0; i < dataTypes.Length; i++)
+            {
+                _ppdSrvGetPerIdentityData(self, dataTypes[i], identity);
+            }
+        }
+
+        if (Array.IndexOf(dataTypes, typeof(ToolbarPerPlayerData)) >= 0 &&
+            _sessionCompSessionProp?.GetValue(self) is Session srvSession)
+        {
+            EnsureServerToolbarForIdentity(srvSession, identity);
+        }
+    }
+
+    private static void EnsureServerToolbarForIdentity(Session serverSession, IdentityId identity)
+    {
+        try
+        {
+            if (serverSession == null || serverSession.IsUnloading || !identity.IsValid())
+                return;
+
+            PlayerToolbarServerSessionComponent? tbSrv = serverSession.TryGet<PlayerToolbarServerSessionComponent>();
+            if (tbSrv == null)
+                return;
+
+            var cfg = _tbSrvConfigField?.GetValue(tbSrv) as PlayerToolbarServerConfiguration;
+            var ppd = _tbSrvPpdField?.GetValue(tbSrv) as IPerPlayerData;
+            if (cfg?.DefaultToolbar == null || ppd == null)
+                return;
+
+            ToolbarPerPlayerData tbData = ppd.GetPerPlayerData<ToolbarPerPlayerData>(identity);
+            if (tbData != null && tbData.ToolbarTiles.Count == 0)
+            {
+                cfg.DefaultToolbar.ResetToolbar(tbData);
+                _tbSrvRemoveLockedMethod?.Invoke(tbSrv, new object[] { identity });
+                _log($"[ToolbarFix] Initialized default toolbar on server for player {identity} ({tbData.ToolbarTiles.Count} rows).");
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("EnsureServerToolbarForIdentity", ex);
+        }
+    }
+
+    public static void EnsureClientToolbarSynced(Session clientSession, Action<string> log)
+    {
+        try
+        {
+            if (clientSession == null || clientSession.IsUnloading)
+                return;
+
+            var tbState = clientSession.TryGet<PlayerToolbarStateSessionComponent>();
+            var players = clientSession.TryGet<ClientPlayersSessionComponent>();
+            var ppdCli = clientSession.TryGet<InProcessPerPlayerDataClientSessionComponent>();
+            if (tbState == null || players == null || ppdCli == null || _tbCliDataField == null || _tbCliSyncTilesMethod == null)
+                return;
+
+            IdentityId localId = players.LocalPlayerIdentity;
+            if (!localId.IsValid())
+                return;
+
+            if (LookupRealPerPlayerData(ppdCli, typeof(ToolbarPerPlayerData), localId) is not ToolbarPerPlayerData realData)
+                return;
+
+            object? currentData = _tbCliDataField.GetValue(tbState);
+            bool needSwap = !ReferenceEquals(currentData, realData);
+            bool emptyUi = tbState.Tiles.Count == 0 && realData.ToolbarTiles.Count > 0;
+            if (!needSwap && !emptyUi)
+                return;
+
+            if (needSwap)
+            {
+                _tbCliDataField.SetValue(tbState, realData);
+                if (!_hookedToolbarDataObjs.TryGetValue(realData, out _))
+                {
+                    _hookedToolbarDataObjs.Add(realData, tbState);
+                    NotifyCollectionChangedEventHandler handler = (_, _) =>
+                    {
+                        try
+                        {
+                            _tbCliSyncTilesMethod.Invoke(tbState, null);
+                        }
+                        catch
+                        {
+                        }
+                    };
+                    realData.ToolbarTiles.CollectionChanged += handler;
+                }
+            }
+
+            _tbCliSyncTilesMethod.Invoke(tbState, null);
+            LogOnce("tb_resync_" + (long)localId, $"[ToolbarFix] Synced replicated ToolbarPerPlayerData to client HUD ({realData.ToolbarTiles.Count} rows).");
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("EnsureClientToolbarSynced", ex);
+        }
+    }
+
+    private static void DetourFilterAndSendCommandBuffer(object self, object localCommandBuffer)
+    {
+        if (self == null || localCommandBuffer == null)
+            return;
+
+        try
+        {
+            object? pipeline = _oopPipelineField?.GetValue(self);
+            if (pipeline == null || _oopGetOutboundFrameMethod == null || _oopFrameSignalsField == null || _oopEnqueueSignalAction == null)
+                return;
+
+            object? outboundFrame = _oopGetOutboundFrameMethod.Invoke(pipeline, new[] { localCommandBuffer });
+            if (outboundFrame == null || _oopFrameSignalsField.GetValue(outboundFrame) is not IList signals || signals.Count == 0)
+                return;
+
+            bool isServer = _oopServerTransportType != null && _oopServerTransportType.IsInstanceOfType(self) && _oopServerIsReplicatedFunc != null;
+            object? netMapper = null;
+            if (isServer)
+            {
+                object? sessComp = _oopSessionCompProp?.GetValue(self) ?? _oopSessionCompField?.GetValue(self);
+                if (sessComp != null)
+                    netMapper = _oopNetIdMapperField?.GetValue(sessComp);
+            }
+
+            for (int i = 0; i < signals.Count; i++)
+            {
+                object? boxedSignal = signals[i];
+                if (boxedSignal == null)
+                    continue;
+
+                if (isServer && ShouldFilterServerSignal(self, netMapper, boxedSignal))
+                {
+                    long total = Interlocked.Increment(ref _filteredServerSignalsCount);
+                    MaybeLogRateLimited(ref _lastFilteredSignalSummaryTicks,
+                        $"[NetPerf] Pre-filtered server signal(s) referencing unreplicated/removing entities (total={total}).");
+                    continue;
+                }
+
+                _oopEnqueueSignalAction(self, boxedSignal);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("OutOfProcessPeerTransport.FilterAndSendCommandBuffer", ex);
+        }
+    }
+
+    private static bool ShouldFilterServerSignal(object serverTransport, object? netMapper, object boxedSignal)
+    {
+        if (_recSignalArgsField?.GetValue(boxedSignal) is not IList args || args.Count == 0)
+            return false;
+
+        for (int i = 0; i < args.Count; i++)
+        {
+            object? arg = args[i];
+            if (arg == null)
+                continue;
+
+            object? wrap = _recArgEntityWrapField?.GetValue(arg);
+            if (wrap != null)
+            {
+                object? entityObj = _entityWrapEntityField?.GetValue(wrap);
+                if (entityObj != null && !_oopServerIsReplicatedFunc!(serverTransport, entityObj))
+                    return true;
+            }
+
+            object? objArg = _recArgObjField?.GetValue(arg);
+            if (objArg != null)
+            {
+                bool isTracked = objArg is Entity || (netMapper != null && _mapperHasIdOrRetiredFunc != null && _mapperHasIdOrRetiredFunc(netMapper, objArg));
+                if (isTracked && !_oopServerIsReplicatedFunc!(serverTransport, objArg))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static unsafe void DetourOopProcessFromRemote(object self)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            IPeerToPeerSession? communication = _oopCompGetCommFunc?.Invoke(self);
+            if (communication == null)
+                return;
+
+            _oopCompOverrideReplayAction?.Invoke(self);
+
+            while (communication.TryReadNextMessage(1, out IPeerToPeerSession.Message message))
+            {
+                using (message)
+                {
+                    object? transport = _oopCompTryGetTransportFunc?.Invoke(self, message.RemotePeer);
+                    if (transport == null)
+                        continue;
+
+                    ProcessOopPacket(transport, message.GetContents());
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("OutOfProcessPeerTransportSessionComponent.ProcessFromRemote", ex);
+        }
+    }
+
+    private static unsafe void ProcessOopPacket(object transport, ReadOnlySpan<byte> data)
+    {
+        if (_oopCreateDeserializeCtxFunc == null || _oopDispatchChunkAction == null)
+            return;
+
+        List<object> chunks = _oopDecodedChunksScratch ??= new List<object>(16);
+        chunks.Clear();
+
+        fixed (byte* ptr = data)
+        {
+            using UnmanagedMemoryStream stream = new UnmanagedMemoryStream(ptr, data.Length);
+            using SerializationContext ctx = _oopCreateDeserializeCtxFunc(transport, stream);
+            using BinaryArchiveReader reader = new BinaryArchiveReader(ctx);
+            int count = reader.GetChunks().Count;
+            for (int i = 0; i < count; i++)
+            {
+                string chunkName = i == 0 ? "[Main]" : i.ToString();
+                try
+                {
+                    object item = reader.ReadChunk<object>(chunkName);
+                    if (item != null)
+                        chunks.Add(item);
+                }
+                catch (SerializationException ex) when (IsNoMatchingLocalPairing(ex))
+                {
+                    if (_config.SuppressPairingLogSpam)
+                    {
+                        long total = Interlocked.Increment(ref _suppressedPairingErrorsCount);
+                        MaybeLogRateLimited(ref _lastPairingSummaryTicks,
+                            $"[NetPerf] Suppressed {total} out-of-order network pairing skip(s) (prevents client micro-lags).");
+                    }
+                    else
+                    {
+                        Log.Default.Warning($"Transport unit failed network pairing, skipping: {ex}");
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < chunks.Count; i++)
+        {
+            _oopDispatchChunkAction(transport, chunks[i]);
+        }
+        chunks.Clear();
+    }
+
+    private static bool IsNoMatchingLocalPairing(Exception ex)
+    {
+        for (Exception? cur = ex; cur != null; cur = cur.InnerException)
+        {
+            if (cur.GetType().Name == "NoMatchingLocalPairingException")
+                return true;
+        }
+        return false;
+    }
+
+    private static void MaybeLogRateLimited(ref long lastTicksField, string message)
+    {
+        long now = Environment.TickCount64;
+        long prev = Interlocked.Read(ref lastTicksField);
+        if (prev == 0 || now - prev >= 30_000)
+        {
+            if (Interlocked.CompareExchange(ref lastTicksField, now, prev) == prev)
+            {
+                _log(message);
+            }
+        }
     }
 }

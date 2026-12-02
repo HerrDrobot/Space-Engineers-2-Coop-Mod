@@ -31,7 +31,7 @@ internal sealed class CoopFriendMarkers : IDisposable
 {
 	private const string MarkerIdentifierPrefix = "SE2Coop_Friend_";
 
-	private const double MinMoveDistanceMeters = 0.15;
+	private const double MinMoveDistanceMeters = 0.75;
 
 	private const double HeadOffsetMeters = 2.15;
 
@@ -127,10 +127,11 @@ internal sealed class CoopFriendMarkers : IDisposable
 	{
 		if (_pollTimer == null && Volatile.Read(in _disposed) == 0)
 		{
+			int intervalMs = Math.Max(500, _config.FriendMarkerIntervalMs);
 			_pollTimer = new Timer(delegate
 			{
 				TriggerSyncNow();
-			}, null, TimeSpan.FromSeconds(2L), TimeSpan.FromMilliseconds(350L, 0L));
+			}, null, TimeSpan.FromSeconds(2L), TimeSpan.FromMilliseconds(intervalMs));
 		}
 	}
 
