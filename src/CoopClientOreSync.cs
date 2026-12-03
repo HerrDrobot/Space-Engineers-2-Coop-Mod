@@ -100,6 +100,7 @@ internal static class CoopClientOreSync
     private static PropertyInfo? _storageDataProviderProp;
     private static PropertyInfo? _planetProviderProp;
     private static PropertyInfo? _storageShapeProp;
+    private static Type? _planetStorageProviderConcreteType;
     private static PropertyInfo? _shapeRadiusProp;
     private static PropertyInfo? _shapeOuterRadiusProp;
     private static PropertyInfo? _shapeCenterProp;
@@ -244,7 +245,8 @@ internal static class CoopClientOreSync
                 _storageDataProviderProp = _planetStorageProp?.PropertyType.GetProperty("DataProvider", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _planetProviderProp = typeof(VoxelPlanetComponent).GetProperty("Provider", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 Type? iPlanetStorageProviderType = FindType(voxelAsm, voxelClientAsm, "Keen.VRage.Voxels.Storage.Planet.IPlanetStorageProvider", "IPlanetStorageProvider");
-                Type? planetStorageProviderType = iPlanetStorageProviderType ?? _planetProviderProp?.PropertyType ?? FindType(voxelAsm, voxelClientAsm, "Keen.VRage.Voxels.Storage.Planet.PlanetStorageProvider", "PlanetStorageProvider");
+                _planetStorageProviderConcreteType = FindType(voxelAsm, voxelClientAsm, "Keen.VRage.Voxels.Storage.Planet.PlanetStorageProvider", "PlanetStorageProvider");
+                Type? planetStorageProviderType = iPlanetStorageProviderType ?? _planetProviderProp?.PropertyType ?? _planetStorageProviderConcreteType;
                 _storageShapeProp = planetStorageProviderType?.GetProperty("Shape", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 Type? shapeType = _storageShapeProp?.PropertyType;
                 _shapeRadiusProp = shapeType?.GetProperty("Radius", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -585,16 +587,32 @@ internal static class CoopClientOreSync
 
     private static object? TryGetPlanetStorageProvider(VoxelPlanetComponent planet)
     {
-        object? direct = _planetProviderProp?.GetValue(planet);
-        if (direct != null)
-            return direct;
-        object? storage = _planetStorageProp?.GetValue(planet);
-        if (storage == null)
-            return null;
-        if (_storageDataProviderProp != null)
-            return _storageDataProviderProp.GetValue(storage);
-        PropertyInfo? dynProp = storage.GetType().GetProperty("DataProvider", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-        return dynProp?.GetValue(storage);
+        object? raw = _planetProviderProp?.GetValue(planet);
+        if (raw == null)
+        {
+            object? storage = _planetStorageProp?.GetValue(planet);
+            if (storage != null)
+            {
+                raw = _storageDataProviderProp != null
+                    ? _storageDataProviderProp.GetValue(storage)
+                    : storage.GetType().GetProperty("DataProvider", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(storage);
+            }
+        }
+
+        // Unwrap PlanetStorageProvider+WithComposition / WithImmutableComposition to concrete PlanetStorageProvider
+        object? current = raw;
+        for (int depth = 0; depth < 4 && current != null; depth++)
+        {
+            if (_planetStorageProviderConcreteType == null || _planetStorageProviderConcreteType.IsInstanceOfType(current))
+                return current;
+
+            PropertyInfo? innerProp = current.GetType().GetProperty("Provider", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            object? next = innerProp?.GetValue(current);
+            if (next == null || ReferenceEquals(next, current))
+                break;
+            current = next;
+        }
+        return current;
     }
 
     private static object? TryGetShapeProvider(object? storageProvider)

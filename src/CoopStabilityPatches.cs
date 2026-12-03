@@ -102,6 +102,8 @@ public static class CoopStabilityPatches
     private static bool _reconnectPatchesInstalled;
     private static bool _steamClosePatched;
     private static bool _gcnPatchesInstalled;
+    private static bool _windTurbinePatchInstalled;
+    private static bool _transferItemPatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -213,6 +215,18 @@ public static class CoopStabilityPatches
     private static FieldInfo? _rbColliderField;
     private static Action<object>? _rbBaseDestroyAction;
 
+    // TerminalInventoryInteraction.TransferItemAsync CrashShield (prevents NetworkStoryRemoteFaultException crash on client)
+    private delegate Keen.VRage.Library.Threading.Task<(Keen.Game2.Simulation.WorldObjects.Items.ItemTransferResult Reason, Keen.VRage.Library.Mathematics.FixedPoint Amount, Keen.VRage.Library.Mathematics.FixedPoint Total)?> TransferItemOrigDelegate(
+        object instance,
+        Keen.Game2.Simulation.StreamedUI.Terminal.Inventories.InventoryModel targetInventory,
+        Keen.Game2.Simulation.StreamedUI.Terminal.Inventories.InventoryItemModel movedItem,
+        Keen.VRage.Library.Mathematics.FixedPoint? amount,
+        int? targetSlot);
+    private static TransferItemOrigDelegate? _origTransferItemAsync;
+
+    // WindTurbineIndicatorComponent.UpdateState guard (prevents "Data not found" crash on FunctionalProperty replication)
+    private delegate void WindTurbineUpdateState2Delegate(object instance, in Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbineDynamicData dyn, Keen.VRage.DCS.Accessors.Optional<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbinePlacementData> placement);
+    private static WindTurbineUpdateState2Delegate? _windTurbineUpdateState2;
     // GameClientNetworkingComponent 30s-hello-timeout & disposal safety caches
     private static FieldInfo? _gcnCommsField;
     private static FieldInfo? _gcnServerField;
@@ -1786,6 +1800,121 @@ public static class CoopStabilityPatches
 
                 _reconnectPatchesInstalled = true;
             }
+
+            // 14. WindTurbineIndicatorComponent.UpdateState() CrashShield
+            if (!_windTurbinePatchInstalled && _config.EnableCrashShield)
+            {
+                Type? wtType = typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Production.WindTurbineIndicatorComponent);
+                const BindingFlags wtAny = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                MethodInfo? wtUpdate0 = wtType.GetMethod("UpdateState", wtAny, null, Type.EmptyTypes, null);
+                MethodInfo? wtUpdate2 = wtType.GetMethods(wtAny).FirstOrDefault(m => m.Name == "UpdateState" && m.GetParameters().Length == 2);
+                MethodInfo? wtRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourWindTurbineUpdateState), BindingFlags.NonPublic | BindingFlags.Static);
+
+                if (wtUpdate0 != null && wtUpdate2 != null && wtRepl != null)
+                {
+                    var dmWt = new DynamicMethod(
+                        "SE2Coop_WindTurbineUpdateState2",
+                        typeof(void),
+                        new[]
+                        {
+                            typeof(object),
+                            typeof(Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbineDynamicData).MakeByRefType(),
+                            typeof(Keen.VRage.DCS.Accessors.Optional<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbinePlacementData>)
+                        },
+                        wtType.Module,
+                        skipVisibility: true);
+                    ILGenerator ilWt = dmWt.GetILGenerator();
+                    ilWt.Emit(OpCodes.Ldarg_0);
+                    ilWt.Emit(OpCodes.Castclass, wtType);
+                    ilWt.Emit(OpCodes.Ldarg_1);
+                    ilWt.Emit(OpCodes.Ldarg_2);
+                    ilWt.Emit(OpCodes.Call, wtUpdate2);
+                    ilWt.Emit(OpCodes.Ret);
+                    _windTurbineUpdateState2 = (WindTurbineUpdateState2Delegate)dmWt.CreateDelegate(typeof(WindTurbineUpdateState2Delegate));
+
+                    if (CoopDetour.PatchMethod(wtUpdate0, wtRepl, "WindTurbineIndicatorComponent.UpdateState", _log))
+                    {
+                        RuntimePatchesApplied++;
+                        _windTurbinePatchInstalled = true;
+                    }
+                }
+            }
+
+            // 15. TerminalInventoryInteraction.TransferItemAsync CrashShield (catches NetworkStoryRemoteFaultException from server)
+            if (!_transferItemPatchInstalled && _config.EnableCrashShield)
+            {
+                Type? tiiType = typeof(Keen.Game2.Client.UI.TerminalScreen.TerminalInventoryInteraction);
+                MethodInfo? transferMethod = tiiType.GetMethod("TransferItemAsync", BindingFlags.Public | BindingFlags.Instance);
+                Type? smType = tiiType.GetNestedTypes(BindingFlags.NonPublic)
+                    .FirstOrDefault(t => t.Name.StartsWith("<TransferItemAsync>d__", StringComparison.Ordinal));
+                MethodInfo? transferRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourTransferItemAsync), BindingFlags.NonPublic | BindingFlags.Static);
+
+                if (transferMethod != null && smType != null && transferRepl != null)
+                {
+                    Type retTaskType = transferMethod.ReturnType; // Keen.VRage.Library.Threading.Task<...>
+                    Type builderType = smType.GetField("<>t__builder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.FieldType;
+                    MethodInfo createBuilder = builderType.GetMethod("Create", BindingFlags.Public | BindingFlags.Static)!;
+                    MethodInfo startBuilder = builderType.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                        .First(m => m.Name == "Start" && m.IsGenericMethodDefinition)
+                        .MakeGenericMethod(smType);
+                    MethodInfo getTask = builderType.GetProperty("Task", BindingFlags.Public | BindingFlags.Instance)!.GetGetMethod()!;
+
+                    var dmT = new DynamicMethod(
+                        "SE2Coop_StartTransferItemAsync",
+                        retTaskType,
+                        new[]
+                        {
+                            typeof(object),
+                            typeof(Keen.Game2.Simulation.StreamedUI.Terminal.Inventories.InventoryModel),
+                            typeof(Keen.Game2.Simulation.StreamedUI.Terminal.Inventories.InventoryItemModel),
+                            typeof(Keen.VRage.Library.Mathematics.FixedPoint?),
+                            typeof(int?)
+                        },
+                        tiiType.Module,
+                        skipVisibility: true);
+                    ILGenerator ilT = dmT.GetILGenerator();
+                    LocalBuilder smLoc = ilT.DeclareLocal(smType);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Initobj, smType);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Call, createBuilder);
+                    ilT.Emit(OpCodes.Stfld, smType.GetField("<>t__builder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Ldarg_0);
+                    ilT.Emit(OpCodes.Castclass, tiiType);
+                    ilT.Emit(OpCodes.Stfld, smType.GetField("<>4__this", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Ldarg_1);
+                    ilT.Emit(OpCodes.Stfld, smType.GetField("targetInventory", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Ldarg_2);
+                    ilT.Emit(OpCodes.Stfld, smType.GetField("movedItem", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Ldarg_3);
+                    ilT.Emit(OpCodes.Stfld, smType.GetField("amount", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Ldarg_S, (byte)4);
+                    ilT.Emit(OpCodes.Stfld, smType.GetField("targetSlot", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Ldc_I4_M1);
+                    ilT.Emit(OpCodes.Stfld, smType.GetField("<>1__state", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Ldflda, smType.GetField("<>t__builder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Call, startBuilder);
+                    ilT.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilT.Emit(OpCodes.Ldflda, smType.GetField("<>t__builder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilT.Emit(OpCodes.Call, getTask);
+                    ilT.Emit(OpCodes.Ret);
+
+                    _origTransferItemAsync = (TransferItemOrigDelegate)dmT.CreateDelegate(typeof(TransferItemOrigDelegate));
+                    if (CoopDetour.PatchMethod(transferMethod, transferRepl, "TerminalInventoryInteraction.TransferItemAsync", _log))
+                    {
+                        RuntimePatchesApplied++;
+                        _transferItemPatchInstalled = true;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -1794,6 +1923,58 @@ public static class CoopStabilityPatches
     }
 
     // -------------------- STEAM P2P & SERVER REJOIN DETOURS --------------------
+
+    private static async Keen.VRage.Library.Threading.Task<(Keen.Game2.Simulation.WorldObjects.Items.ItemTransferResult Reason, Keen.VRage.Library.Mathematics.FixedPoint Amount, Keen.VRage.Library.Mathematics.FixedPoint Total)?> DetourTransferItemAsync(
+        object self,
+        Keen.Game2.Simulation.StreamedUI.Terminal.Inventories.InventoryModel targetInventory,
+        Keen.Game2.Simulation.StreamedUI.Terminal.Inventories.InventoryItemModel movedItem,
+        Keen.VRage.Library.Mathematics.FixedPoint? amount,
+        int? targetSlot)
+    {
+        if (self == null || _origTransferItemAsync == null)
+            return null;
+
+        try
+        {
+            return await _origTransferItemAsync(self, targetInventory, movedItem, amount, targetSlot);
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("TerminalInventoryInteraction.TransferItemAsync", ex);
+            return null;
+        }
+    }
+
+    private static void DetourWindTurbineUpdateState(object selfObj)
+    {
+        if (selfObj is not Keen.Game2.Client.WorldObjects.CubeBlocks.Production.WindTurbineIndicatorComponent self)
+            return;
+
+        try
+        {
+            if (self.Entity == null || self.Data.Scene == null || self.Data.Entity == DEntity.Empty)
+                return;
+
+            Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbineDynamicData dyn = default;
+            if (self.Data.TryGet(out Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbinePlacementData placement))
+            {
+                if (!self.Data.TryGet(out dyn))
+                {
+                    RecordShieldCatch("WindTurbineIndicatorComponent.UpdateState (missing WindTurbineDynamicData)", null);
+                    return;
+                }
+                _windTurbineUpdateState2?.Invoke(self, in dyn, new Keen.VRage.DCS.Accessors.Optional<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbinePlacementData>(in placement));
+            }
+            else
+            {
+                _windTurbineUpdateState2?.Invoke(self, in dyn, default);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("WindTurbineIndicatorComponent.UpdateState", ex);
+        }
+    }
 
     private static void DetourSteamCloseConnection(object self, GameServiceUser user)
     {
