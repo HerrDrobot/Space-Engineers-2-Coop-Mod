@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\Release\</OutputPath>
+    <SE2GameDir Condition="'$(SE2GameDir)' == '' and '$(SE2_GAME_DIR)' != ''">$(SE2_GAME_DIR)</SE2GameDir>
+    <SE2GameDir Condition="'$(SE2GameDir)' == ''">F:\SteamLibrary\steamapps\common\SpaceEngineers2\Game2</SE2GameDir>
+    <CoopModDll Condition="'$(CoopModDll)' == ''">$(MSBuildThisFileDirectory)..\..\src\bin\Release\SE2CoopMod.dll</CoopModDll>
+  </PropertyGroup>
+  <Target Name="ValidateSE2Refs" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(SE2GameDir)\VRage.Library.dll')" Text="SE2GameDir '$(SE2GameDir)' does not contain VRage.Library.dll. Pass -p:SE2GameDir=&quot;...&quot; or set SE2_GAME_DIR." />
+    <Error Condition="!Exists('$(CoopModDll)')" Text="SE2CoopMod.dll not found at '$(CoopModDll)'. Build src\SE2CoopMod.csproj first." />
+  </Target>
+  <ItemGroup>
+    <Reference Include="SE2CoopMod"><HintPath>$(CoopModDll)</HintPath></Reference>
+    <Reference Include="VRage.Library"><HintPath>$(SE2GameDir)\VRage.Library.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Core"><HintPath>$(SE2GameDir)\VRage.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Core.Game"><HintPath>$(SE2GameDir)\VRage.Core.Game.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.DCS"><HintPath>$(SE2GameDir)\VRage.DCS.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Multiplayer"><HintPath>$(SE2GameDir)\VRage.Multiplayer.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Voxels"><HintPath>$(SE2GameDir)\VRage.Voxels.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Steamworks.NET"><HintPath>$(SE2GameDir)\Steamworks.NET.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Game2.Client"><HintPath>$(SE2GameDir)\Game2.Client.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Game2.Simulation"><HintPath>$(SE2GameDir)\Game2.Simulation.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Game2.Game"><HintPath>$(SE2GameDir)\Game2.Game.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Steam"><HintPath>$(SE2GameDir)\VRage.Steam.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Analytics"><HintPath>$(SE2GameDir)\VRage.Analytics.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="VRage.Physics"><HintPath>$(SE2GameDir)\VRage.Physics.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Avalonia.Base"><HintPath>$(SE2GameDir)\Avalonia.Base.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Avalonia.Controls"><HintPath>$(SE2GameDir)\Avalonia.Controls.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

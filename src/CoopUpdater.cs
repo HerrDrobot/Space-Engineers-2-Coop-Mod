@@ -155,50 +155,133 @@ internal sealed class CoopUpdater : IDisposable
 		RemoteReleaseInfo? apiInfo = await TryFetchFromReleasesApiAsync(apiUrl).ConfigureAwait(false);
 		RemoteReleaseInfo? manifestInfo = await TryFetchFromVersionManifestAsync(manifestUrl).ConfigureAwait(false);
 
+		UpdateStatus status = EvaluateRemoteInfo(apiInfo, manifestInfo, ModInfo.Version, repo, _config.IsGerman);
+		if (status.State == UpdateCheckState.Error)
+		{
+			_log($"Update check offline/unavailable for {repo}: {status.ErrorMessage}");
+		}
+		else if (status.State == UpdateCheckState.UpdateAvailable)
+		{
+			_log($"Update available: installed v{status.CurrentVersion}, latest v{status.LatestVersion} ({status.DownloadUrl})");
+		}
+		else
+		{
+			_log($"Mod is up to date (installed v{status.CurrentVersion}, remote v{status.LatestVersion}).");
+		}
+		return status;
+	}
+
+	internal static UpdateStatus EvaluateRemoteInfo(
+		RemoteReleaseInfo? apiInfo,
+		RemoteReleaseInfo? manifestInfo,
+		string installedVersion,
+		string repo,
+		bool isGerman = true)
+	{
 		RemoteReleaseInfo? best = PickBestReleaseInfo(apiInfo, manifestInfo);
 		if (best == null || string.IsNullOrWhiteSpace(best.Version))
 		{
-			_log($"Update check: no published release/manifest found for {repo} (assuming up to date: v{ModInfo.Version}).");
 			return new UpdateStatus
 			{
-				State = UpdateCheckState.UpToDate,
-				CurrentVersion = ModInfo.Version,
-				LatestVersion = ModInfo.Version,
-				ReleasePageUrl = $"https://github.com/{repo}/releases"
+				State = UpdateCheckState.Error,
+				CurrentVersion = installedVersion,
+				LatestVersion = string.Empty,
+				ReleasePageUrl = $"https://github.com/{repo}/releases",
+				ErrorMessage = isGerman ? "Offline oder Update-Server nicht erreichbar." : "Offline or update server unreachable."
 			};
 		}
 
-		// Attach SHA256 from manifest if API returned same version without hash
+		// Attach SHA256 from manifest when API matched same version
 		string sha = best.ZipSha256;
 		if (string.IsNullOrWhiteSpace(sha) && manifestInfo != null && CompareVersions(manifestInfo.Version, best.Version) == 0)
 		{
 			sha = manifestInfo.ZipSha256;
 		}
 
-		int cmp = CompareVersions(best.Version, ModInfo.Version);
-		if (cmp > 0 && !string.IsNullOrWhiteSpace(best.DownloadUrl))
+		int cmp = CompareVersions(best.Version, installedVersion);
+		if (cmp > 0)
 		{
-			_log($"Update available: installed v{ModInfo.Version}, latest v{best.Version} ({best.DownloadUrl})");
+			if (string.IsNullOrWhiteSpace(best.DownloadUrl))
+			{
+				return new UpdateStatus
+				{
+					State = UpdateCheckState.Error,
+					CurrentVersion = installedVersion,
+					LatestVersion = best.Version,
+					ReleasePageUrl = string.IsNullOrWhiteSpace(best.ReleasePageUrl) ? $"https://github.com/{repo}/releases" : best.ReleasePageUrl,
+					ErrorMessage = isGerman ? $"Release v{best.Version} hat kein passendes ZIP-Asset." : $"Release v{best.Version} has no matching ZIP asset."
+				};
+			}
+			if (!IsValidSha256Hex(sha))
+			{
+				return new UpdateStatus
+				{
+					State = UpdateCheckState.Error,
+					CurrentVersion = installedVersion,
+					LatestVersion = best.Version,
+					ReleasePageUrl = string.IsNullOrWhiteSpace(best.ReleasePageUrl) ? $"https://github.com/{repo}/releases" : best.ReleasePageUrl,
+					ErrorMessage = isGerman ? $"SHA256-Prüfsumme für v{best.Version} fehlt." : $"SHA256 checksum missing for v{best.Version}."
+				};
+			}
+
 			return new UpdateStatus
 			{
 				State = UpdateCheckState.UpdateAvailable,
-				CurrentVersion = ModInfo.Version,
+				CurrentVersion = installedVersion,
 				LatestVersion = best.Version,
 				DownloadUrl = best.DownloadUrl,
 				ReleasePageUrl = string.IsNullOrWhiteSpace(best.ReleasePageUrl) ? $"https://github.com/{repo}/releases" : best.ReleasePageUrl,
 				ReleaseNotes = best.ReleaseNotes,
-				ZipSha256 = sha
+				ZipSha256 = sha.Trim()
 			};
 		}
 
-		_log($"Mod is up to date (installed v{ModInfo.Version}, remote v{best.Version}).");
 		return new UpdateStatus
 		{
 			State = UpdateCheckState.UpToDate,
-			CurrentVersion = ModInfo.Version,
+			CurrentVersion = installedVersion,
 			LatestVersion = best.Version,
 			ReleasePageUrl = string.IsNullOrWhiteSpace(best.ReleasePageUrl) ? $"https://github.com/{repo}/releases" : best.ReleasePageUrl
 		};
+	}
+
+	internal static bool IsValidSha256Hex(string? sha)
+	{
+		if (string.IsNullOrWhiteSpace(sha)) return false;
+		string trimmed = sha.Trim();
+		if (trimmed.Length != 64) return false;
+		for (int i = 0; i < trimmed.Length; i++)
+		{
+			char c = trimmed[i];
+			bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+			if (!isHex) return false;
+		}
+		return true;
+	}
+
+	internal static string SelectMatchingReleaseAssetUrl(JsonElement assetsEl, string version)
+	{
+		if (assetsEl.ValueKind != JsonValueKind.Array)
+			return string.Empty;
+
+		string exactName = $"{ModInfo.ZipAssetPrefix}{version}.zip";
+		string prefixFallbackUrl = string.Empty;
+
+		foreach (JsonElement asset in assetsEl.EnumerateArray())
+		{
+			string name = asset.TryGetProperty("name", out JsonElement nEl) ? (nEl.GetString() ?? string.Empty) : string.Empty;
+			string dl = asset.TryGetProperty("browser_download_url", out JsonElement dEl) ? (dEl.GetString() ?? string.Empty) : string.Empty;
+			if (string.IsNullOrWhiteSpace(dl) || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+				continue;
+
+			if (string.Equals(name, exactName, StringComparison.OrdinalIgnoreCase))
+				return dl;
+
+			if (string.IsNullOrEmpty(prefixFallbackUrl) && name.StartsWith(ModInfo.ZipAssetPrefix, StringComparison.OrdinalIgnoreCase))
+				prefixFallbackUrl = dl;
+		}
+
+		return prefixFallbackUrl;
 	}
 
 	private async Task<RemoteReleaseInfo?> TryFetchFromReleasesApiAsync(string url)
@@ -231,25 +314,9 @@ internal sealed class CoopUpdater : IDisposable
 
 			string htmlUrl = root.TryGetProperty("html_url", out JsonElement htmlEl) ? (htmlEl.GetString() ?? string.Empty) : string.Empty;
 			string body = root.TryGetProperty("body", out JsonElement bodyEl) ? (bodyEl.GetString() ?? string.Empty) : string.Empty;
-			string downloadUrl = string.Empty;
-
-			if (root.TryGetProperty("assets", out JsonElement assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
-			{
-				foreach (JsonElement asset in assetsEl.EnumerateArray())
-				{
-					string name = asset.TryGetProperty("name", out JsonElement nEl) ? (nEl.GetString() ?? string.Empty) : string.Empty;
-					string dl = asset.TryGetProperty("browser_download_url", out JsonElement dEl) ? (dEl.GetString() ?? string.Empty) : string.Empty;
-					if (string.IsNullOrWhiteSpace(dl) || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-					{
-						continue;
-					}
-					downloadUrl = dl;
-					if (name.StartsWith(ModInfo.ZipAssetPrefix, StringComparison.OrdinalIgnoreCase))
-					{
-						break;
-					}
-				}
-			}
+			string downloadUrl = root.TryGetProperty("assets", out JsonElement assetsEl)
+				? SelectMatchingReleaseAssetUrl(assetsEl, version)
+				: string.Empty;
 
 			return new RemoteReleaseInfo
 			{
@@ -319,9 +386,9 @@ internal sealed class CoopUpdater : IDisposable
 	{
 		error = null;
 		UpdateStatus status = CurrentStatus;
-		if (status.State != UpdateCheckState.UpdateAvailable || string.IsNullOrWhiteSpace(status.DownloadUrl))
+		if (status.State != UpdateCheckState.UpdateAvailable || string.IsNullOrWhiteSpace(status.DownloadUrl) || !IsValidSha256Hex(status.ZipSha256))
 		{
-			error = _config.IsGerman ? "Kein gültiges Update zum Herunterladen gefunden." : "No valid update download available.";
+			error = _config.IsGerman ? "Kein gültiges, verifiziertes Update-Paket verfügbar." : "No valid, verified update package available.";
 			return false;
 		}
 
@@ -440,26 +507,57 @@ Start-Sleep -Milliseconds 800
 $tmpRoot = Join-Path $env:TEMP ('SE2CoopUpdate_' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
 try {
+    if (-not $ExpectedZipSha256 -or ($ExpectedZipSha256 -notmatch '^[0-9a-fA-F]{64}$')) {
+        throw 'SHA256 Pruefsumme fehlt oder ist ungueltig! Update abgebrochen.'
+    }
     $zipPath = Join-Path $tmpRoot 'update.zip'
     Write-Host ""Lade Update v$TargetVersion herunter..."" -ForegroundColor Cyan
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest -Uri $DownloadUrl -OutFile $zipPath -UseBasicParsing
-    if ($ExpectedZipSha256) {
-        $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
-        if ($actual -ine $ExpectedZipSha256) { throw ""SHA256 Pruefsumme stimmt nicht ueberein!"" }
-    }
+    $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+    if ($actual -ine $ExpectedZipSha256) { throw ""SHA256 Pruefsumme stimmt nicht ueberein! Erwartet: $ExpectedZipSha256, Erhalten: $actual"" }
     $extractDir = Join-Path $tmpRoot 'extract'
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
     $dll = Get-ChildItem -Path $extractDir -Filter 'SE2CoopMod.dll' -Recurse | Select-Object -First 1
     if (-not $dll) { throw 'SE2CoopMod.dll im Update-Paket nicht gefunden.' }
     $srcDir = $dll.Directory.FullName
     New-Item -ItemType Directory -Force -Path $TargetPluginDir | Out-Null
-    foreach ($f in @('SE2CoopMod.dll','Update-And-Play.ps1','Spielen_und_Updaten.bat','Create-Desktop-Shortcut.ps1')) {
-        $p = Join-Path $srcDir $f
-        if (Test-Path $p) {
-            Copy-Item -Path $p -Destination (Join-Path $TargetPluginDir $f) -Force
-            try { Unblock-File -Path (Join-Path $TargetPluginDir $f) -ErrorAction SilentlyContinue } catch {}
+    $targetDll = Join-Path $TargetPluginDir 'SE2CoopMod.dll'
+    if (Test-Path $targetDll) {
+        try {
+            $fs = [System.IO.File]::Open($targetDll, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $fs.Close()
+        } catch {
+            throw 'SE2CoopMod.dll ist noch durch SE2 gesperrt. Bitte Spiel komplett schliessen.'
         }
+    }
+    $backupDir = Join-Path $tmpRoot 'backup'
+    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+    $backedUp = @()
+    $fileList = @('SE2CoopMod.dll','Update-And-Play.ps1','Spielen_und_Updaten.bat','Create-Desktop-Shortcut.ps1')
+    try {
+        foreach ($f in $fileList) {
+            $dst = Join-Path $TargetPluginDir $f
+            if (Test-Path $dst) {
+                Copy-Item -Path $dst -Destination (Join-Path $backupDir $f) -Force
+                $backedUp += $f
+            }
+        }
+        foreach ($f in $fileList) {
+            $p = Join-Path $srcDir $f
+            if (Test-Path $p) {
+                $dst = Join-Path $TargetPluginDir $f
+                Copy-Item -Path $p -Destination $dst -Force
+                try { Unblock-File -Path $dst -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+    } catch {
+        Write-Host ""Fehler beim Kopieren - stelle Backup wieder her..."" -ForegroundColor Red
+        foreach ($f in $backedUp) {
+            $bak = Join-Path $backupDir $f
+            if (Test-Path $bak) { Copy-Item -Path $bak -Destination (Join-Path $TargetPluginDir $f) -Force -ErrorAction SilentlyContinue }
+        }
+        throw
     }
     Write-Host ""Update auf v$TargetVersion erfolgreich installiert!"" -ForegroundColor Green
     if ($AutoRestart) {
@@ -540,7 +638,7 @@ try {
 		_disposed = true;
 	}
 
-	private sealed class RemoteReleaseInfo
+	internal sealed class RemoteReleaseInfo
 	{
 		public string Version { get; init; } = string.Empty;
 		public string DownloadUrl { get; init; } = string.Empty;

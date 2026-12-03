@@ -4,7 +4,7 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
-using Avalonia.Threading;
+using System.Threading.Tasks;
 using Keen.Game2.Game.Networking;
 using Keen.Game2.Game.SessionComponents;
 using Keen.Game2.Simulation;
@@ -129,6 +129,7 @@ internal sealed class CoopSessionBridge : IDisposable
 		{
 			try { _maintenanceTimer?.Dispose(); } catch { }
 			_maintenanceTimer = null;
+			UnhookComms();
 		}
 	}
 
@@ -163,11 +164,14 @@ internal sealed class CoopSessionBridge : IDisposable
 					if (clientSession != null && clientScene != null && !clientSession.IsUnloading &&
 						Interlocked.CompareExchange(ref _clientReconcileInFlight, 1, 0) == 0)
 					{
+						long sessionGen = CoopStabilityPatches.CurrentSessionGeneration;
 						clientScene.MoveToDCS<TransformsFinalized>().OnCompleted(() =>
 						{
 							try
 							{
-								if (Volatile.Read(in _maintenanceDisposed) == 0 && !clientSession.IsUnloading)
+								if (Volatile.Read(in _maintenanceDisposed) == 0 &&
+									!clientSession.IsUnloading &&
+									sessionGen == CoopStabilityPatches.CurrentSessionGeneration)
 								{
 									CoopStabilityPatches.ReconcileClientOreDetectorsAndMap(clientSession, _log);
 									CoopStabilityPatches.EnsureClientToolbarSynced(clientSession, _log);
@@ -194,42 +198,51 @@ internal sealed class CoopSessionBridge : IDisposable
 			Interlocked.Exchange(ref _clientReconcileInFlight, 0);
 		}
 
-		// 2. Host Zombie Peer Watchdog (every ~1.4s on Main Thread via Dispatcher)
-		if ((Interlocked.Increment(ref _watchdogCounter) & 3) == 0 &&
-			coreScene.GameServer != null &&
-			Interlocked.CompareExchange(ref _watchdogPostPending, 1, 0) == 0)
+		// 2. Host Zombie Peer Watchdog & Tier1 detour guard (every ~1.4s)
+		if ((Interlocked.Increment(ref _watchdogCounter) & 3) == 0)
 		{
 			try
 			{
-				Dispatcher.UIThread.Post(() =>
-				{
-					try
-					{
-						CheckHostZombiePeers(coreScene);
-					}
-					catch
-					{
-					}
-					finally
-					{
-						Interlocked.Exchange(ref _watchdogPostPending, 0);
-					}
-				});
+				CoopDetour.ReapplyIfTierPromoted(_log);
 			}
 			catch
 			{
-				Interlocked.Exchange(ref _watchdogPostPending, 0);
 			}
+		}
+
+		if ((_watchdogCounter & 3) == 0 &&
+			coreScene.GameServer != null &&
+			Interlocked.CompareExchange(ref _watchdogPostPending, 1, 0) == 0)
+		{
+			long watchdogGen = CoopStabilityPatches.CurrentSessionGeneration;
+			_ = Task.Run(() =>
+			{
+				try
+				{
+					if (Volatile.Read(in _maintenanceDisposed) == 0 &&
+						watchdogGen == CoopStabilityPatches.CurrentSessionGeneration)
+					{
+						CheckHostZombiePeers(coreScene, watchdogGen);
+					}
+				}
+				catch
+				{
+				}
+				finally
+				{
+					Interlocked.Exchange(ref _watchdogPostPending, 0);
+				}
+			});
 		}
 	}
 
-	private void CheckHostZombiePeers(GameCoreScene coreScene)
+	private void CheckHostZombiePeers(GameCoreScene coreScene, long sessionGen)
 	{
 		Entity? gameServer = coreScene.GameServer;
 		IGameSession? activeSession = GetActiveSession();
-		if (gameServer == null || activeSession is not IHostedGameSession)
+		if (gameServer == null || activeSession is not IHostedGameSession || sessionGen != CoopStabilityPatches.CurrentSessionGeneration)
 		{
-			_stalePeerFirstSeenMs.Clear();
+			lock (_stalePeerFirstSeenMs) { _stalePeerFirstSeenMs.Clear(); }
 			return;
 		}
 
@@ -240,7 +253,7 @@ internal sealed class CoopSessionBridge : IDisposable
 		HashSet<GameServiceUser> validated = CoopStabilityPatches.GetValidatedServerPeersSnapshot(gns);
 		if (validated.Count == 0)
 		{
-			_stalePeerFirstSeenMs.Clear();
+			lock (_stalePeerFirstSeenMs) { _stalePeerFirstSeenMs.Clear(); }
 			return;
 		}
 
@@ -267,60 +280,102 @@ internal sealed class CoopSessionBridge : IDisposable
 		}
 
 		long now = Environment.TickCount64;
-		var toRemoveTracking = new List<GameServiceUser>();
-		foreach (GameServiceUser tracked in _stalePeerFirstSeenMs.Keys)
-		{
-			if (!validated.Contains(tracked))
-				toRemoveTracking.Add(tracked);
-		}
-		foreach (GameServiceUser r in toRemoveTracking)
-			_stalePeerFirstSeenMs.Remove(r);
+		var toEvict = new List<(GameServiceUser Peer, string Reason)>();
 
-		foreach (GameServiceUser peer in validated)
+		lock (_stalePeerFirstSeenMs)
 		{
-			bool stale = false;
-			string reason = string.Empty;
-
-			try
+			var toRemoveTracking = new List<GameServiceUser>();
+			foreach (GameServiceUser tracked in _stalePeerFirstSeenMs.Keys)
 			{
-				SteamNetworkingIdentity netId = default;
-				bool haveSteamId = activeSession.Communication is { } comms && TryGetPeerSteamIdentity(comms, peer, out netId);
-				ulong steam64 = haveSteamId ? netId.GetSteamID64() : 0UL;
+				if (!validated.Contains(tracked))
+					toRemoveTracking.Add(tracked);
+			}
+			foreach (GameServiceUser r in toRemoveTracking)
+				_stalePeerFirstSeenMs.Remove(r);
 
-				if (haveSteamId && steam64 != 0 && lobbyMembers != null && !lobbyMembers.Contains(steam64))
+			foreach (GameServiceUser peer in validated)
+			{
+				bool stale = false;
+				string reason = string.Empty;
+
+				try
 				{
-					stale = true;
-					reason = "left Steam lobby";
-				}
-				else if (haveSteamId)
-				{
-					ESteamNetworkingConnectionState state = SteamNetworkingMessages.GetSessionConnectionInfo(ref netId, out _, out _);
-					if (state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_None ||
-						state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer ||
-						state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
+					SteamNetworkingIdentity netId = default;
+					bool haveSteamId = activeSession.Communication is { } comms && TryGetPeerSteamIdentity(comms, peer, out netId);
+					ulong steam64 = haveSteamId ? netId.GetSteamID64() : 0UL;
+
+					if (haveSteamId && steam64 != 0 && lobbyMembers != null && !lobbyMembers.Contains(steam64))
 					{
 						stale = true;
-						reason = $"Steam state={state}";
+						reason = "left Steam lobby";
+					}
+					else if (haveSteamId)
+					{
+						ESteamNetworkingConnectionState state = SteamNetworkingMessages.GetSessionConnectionInfo(ref netId, out _, out _);
+						if (state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_None ||
+							state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ClosedByPeer ||
+							state == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
+						{
+							stale = true;
+							reason = $"Steam state={state}";
+						}
 					}
 				}
-			}
-			catch
-			{
-			}
+				catch
+				{
+				}
 
-			if (!stale)
-			{
-				_stalePeerFirstSeenMs.Remove(peer);
-				continue;
-			}
+				if (!stale)
+				{
+					_stalePeerFirstSeenMs.Remove(peer);
+					continue;
+				}
 
-			if (!_stalePeerFirstSeenMs.TryGetValue(peer, out long firstSeen))
-			{
-				_stalePeerFirstSeenMs[peer] = now;
+				if (!_stalePeerFirstSeenMs.TryGetValue(peer, out long firstSeen))
+				{
+					_stalePeerFirstSeenMs[peer] = now;
+				}
+				else if (now - firstSeen >= 6000L)
+				{
+					_stalePeerFirstSeenMs.Remove(peer);
+					toEvict.Add((peer, reason));
+				}
 			}
-			else if (now - firstSeen >= 6000L)
+		}
+
+		if (toEvict.Count == 0 || sessionGen != CoopStabilityPatches.CurrentSessionGeneration)
+			return;
+
+		WorldSessionComponent? serverWorld = gameServer.TryGet<WorldSessionComponent>();
+		Scene? serverScene = serverWorld?.Scene;
+		Session? serverSession = serverWorld?.OwnedSession;
+
+		if (serverScene != null && serverSession != null && !serverSession.IsUnloading)
+		{
+			serverScene.MoveToDCS<TransformsFinalized>().OnCompleted(() =>
 			{
-				_stalePeerFirstSeenMs.Remove(peer);
+				if (Volatile.Read(in _maintenanceDisposed) != 0 ||
+					serverSession.IsUnloading ||
+					sessionGen != CoopStabilityPatches.CurrentSessionGeneration)
+				{
+					return;
+				}
+				foreach (var (peer, reason) in toEvict)
+				{
+					if (CoopStabilityPatches.EvictStaleServerPeer(gns, peer, reason))
+					{
+						RecordEvent($"Abgestürzter/getrennter Spieler bereinigt ({reason}) – Rejoin bereit");
+						_friendMarkers.TriggerSyncNow();
+					}
+				}
+			});
+		}
+		else
+		{
+			foreach (var (peer, reason) in toEvict)
+			{
+				if (sessionGen != CoopStabilityPatches.CurrentSessionGeneration)
+					break;
 				if (CoopStabilityPatches.EvictStaleServerPeer(gns, peer, reason))
 				{
 					RecordEvent($"Abgestürzter/getrennter Spieler bereinigt ({reason}) – Rejoin bereit");
@@ -330,20 +385,30 @@ internal sealed class CoopSessionBridge : IDisposable
 		}
 	}
 
-	private static bool TryGetPeerSteamIdentity(IPeerToPeerSession comms, GameServiceUser user, out SteamNetworkingIdentity identity)
+	internal static bool TryGetPeerSteamIdentity(IPeerToPeerSession? comms, GameServiceUser user, out SteamNetworkingIdentity identity)
 	{
 		identity = default;
+		if (comms == null)
+			return false;
 		try
 		{
-			MethodInfo? m = comms.GetType().GetMethod("TryGetIdentity", BindingFlags.Public | BindingFlags.Instance);
-			if (m != null)
+			object? cur = comms;
+			for (int depth = 0; cur != null && depth < 5; depth++)
 			{
-				object?[] args = new object?[] { user, default(SteamNetworkingIdentity) };
-				if (m.Invoke(comms, args) is true && args[1] is SteamNetworkingIdentity sni)
+				MethodInfo? m = cur.GetType().GetMethod("TryGetIdentity", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+				if (m != null)
 				{
-					identity = sni;
-					return true;
+					object?[] args = new object?[] { user, default(SteamNetworkingIdentity) };
+					if (m.Invoke(cur, args) is true && args[1] is SteamNetworkingIdentity sni)
+					{
+						identity = sni;
+						return true;
+					}
+					return false;
 				}
+
+				FieldInfo? implField = cur.GetType().GetField("_impl", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+				cur = implField?.GetValue(cur);
 			}
 		}
 		catch

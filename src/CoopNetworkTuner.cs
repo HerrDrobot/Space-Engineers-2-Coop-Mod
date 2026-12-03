@@ -91,7 +91,7 @@ internal sealed class CoopNetworkTuner
 		string text2 = Path.Combine(Directory.Exists(folderPath) ? folderPath : (Path.GetDirectoryName(_logFilePath) ?? AppContext.BaseDirectory), "SE2Coop_Report_" + text + ".txt");
 		StringBuilder stringBuilder = new StringBuilder(16384);
 		stringBuilder.AppendLine("============================================================");
-		stringBuilder.AppendLine("  SPACE ENGINEERS 2 CO-OP DIAGNOSTIC REPORT (Mod v2.0.0)");
+		stringBuilder.AppendLine($"  SPACE ENGINEERS 2 CO-OP DIAGNOSTIC REPORT (Mod v{ModInfo.Version})");
 		stringBuilder.AppendLine($"  RuntimePatches={CoopStabilityPatches.RuntimePatchesApplied}, CrashShieldCaught={CoopStabilityPatches.CrashShieldCaughtCount}");
 		StringBuilder stringBuilder2 = stringBuilder;
 		StringBuilder stringBuilder3 = stringBuilder2;
@@ -363,14 +363,27 @@ internal sealed class CoopNetworkTuner
 		}
 	}
 
+	private const long MaxTailScanBytes = 512L * 1024L;
+	private const long MaxInterestingScanBytes = 2L * 1024L * 1024L;
+
 	private static List<string> ReadTailLines(string path, int maxLines)
 	{
 		Queue<string> queue = new Queue<string>(maxLines + 1);
 		using FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-		using StreamReader streamReader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+		bool trimmedPrefix = false;
+		if (stream.Length > MaxTailScanBytes)
+		{
+			stream.Seek(-MaxTailScanBytes, SeekOrigin.End);
+			trimmedPrefix = true;
+		}
+		using StreamReader streamReader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: !trimmedPrefix);
+		if (trimmedPrefix)
+		{
+			_ = streamReader.ReadLine(); // discard partial first line after seek
+		}
 		while (true)
 		{
-			string text = streamReader.ReadLine();
+			string? text = streamReader.ReadLine();
 			if (text == null)
 			{
 				break;
@@ -394,17 +407,23 @@ internal sealed class CoopNetworkTuner
 		};
 		Queue<string> queue = new Queue<string>(maxLines + 1);
 		using FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-		using StreamReader streamReader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+		bool trimmedPrefix = false;
+		if (stream.Length > MaxInterestingScanBytes)
+		{
+			stream.Seek(-MaxInterestingScanBytes, SeekOrigin.End);
+			trimmedPrefix = true;
+		}
+		using StreamReader streamReader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: !trimmedPrefix);
+		if (trimmedPrefix)
+		{
+			_ = streamReader.ReadLine();
+		}
 		while (true)
 		{
-			string text = streamReader.ReadLine();
+			string? text = streamReader.ReadLine();
 			if (text == null)
 			{
 				break;
-			}
-			if (text.Contains("is not serializable", StringComparison.Ordinal) || text.Contains("GrinderTool", StringComparison.Ordinal) || text.Contains("NetworkIdMapper", StringComparison.Ordinal))
-			{
-				continue;
 			}
 			string[] array2 = array;
 			foreach (string value in array2)
@@ -470,18 +489,10 @@ internal sealed class CoopNetworkTuner
 	private static List<string> ExtractCrashTailLines(string path, int maxLines)
 	{
 		List<string> list = ReadTailLines(path, 220);
-		List<string> list2 = new List<string>(maxLines);
-		foreach (string item in list)
+		if (list.Count > maxLines)
 		{
-			if (!item.Contains("is not serializable", StringComparison.Ordinal) && !item.Contains("GrinderTool", StringComparison.Ordinal) && !item.Contains("NetworkIdMapper", StringComparison.Ordinal))
-			{
-				list2.Add(item);
-			}
+			return list.GetRange(list.Count - maxLines, maxLines);
 		}
-		if (list2.Count > maxLines)
-		{
-			return list2.GetRange(list2.Count - maxLines, maxLines);
-		}
-		return list2;
+		return list;
 	}
 }

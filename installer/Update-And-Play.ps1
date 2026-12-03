@@ -131,10 +131,15 @@ function Get-RemoteRelease([string]$repoSlug) {
     try {
         $rel = Invoke-RestMethod -Uri $apiUrl -Headers $headers -TimeoutSec 10 -ErrorAction Stop
         if ($rel -and -not $rel.draft -and $rel.tag_name) {
-            $zipAsset = $rel.assets | Where-Object { $_.name -like "*.zip" } | Select-Object -First 1
+            $verStr = ($rel.tag_name -replace '^[vV]', '')
+            $exactAssetName = "SE2-Coop4P-Freunde-v$verStr.zip"
+            $zipAsset = $rel.assets | Where-Object { $_.name -ieq $exactAssetName } | Select-Object -First 1
+            if (-not $zipAsset) {
+                $zipAsset = $rel.assets | Where-Object { $_.name -like "SE2-Coop4P-Freunde-v*.zip" } | Select-Object -First 1
+            }
             if ($zipAsset) {
                 $apiResult = [PSCustomObject]@{
-                    Version = ($rel.tag_name -replace '^[vV]', '')
+                    Version = $verStr
                     DownloadUrl = $zipAsset.browser_download_url
                     ZipSha256 = ""
                     Notes = ($rel.body | Out-String).Trim()
@@ -278,19 +283,23 @@ if ($needsInstall -and $DownloadUrl) {
 
     $tmpRoot = Join-Path $env:TEMP ("SE2CoopUpdate_" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+    $backupDir = Join-Path $tmpRoot "backup"
+    $backedUpFiles = @()
     try {
+        if (-not $ExpectedZipSha256 -or ($ExpectedZipSha256 -notmatch '^[0-9a-fA-F]{64}$')) {
+            throw "SHA256-Pruefsumme fehlt oder ist ungueltig ($ExpectedZipSha256). Breche unsicheres Update ab."
+        }
+
         $zipPath = Join-Path $tmpRoot "SE2CoopUpdate.zip"
         Write-Host ""
         Write-Host "Lade Update v$TargetVersion herunter..." -ForegroundColor Cyan
         Invoke-WebRequest -Uri $DownloadUrl -OutFile $zipPath -UseBasicParsing
 
-        if ($ExpectedZipSha256) {
-            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
-            if ($actualHash -ine $ExpectedZipSha256) {
-                throw "SHA256-Pruefsumme stimmt nicht ueberein! Erwartet: $ExpectedZipSha256, Erhalten: $actualHash"
-            }
-            Write-Host "SHA256-Pruefsumme verifiziert." -ForegroundColor DarkGreen
+        $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash
+        if ($actualHash -ine $ExpectedZipSha256) {
+            throw "SHA256-Pruefsumme stimmt nicht ueberein! Erwartet: $ExpectedZipSha256, Erhalten: $actualHash"
         }
+        Write-Host "SHA256-Pruefsumme verifiziert." -ForegroundColor DarkGreen
 
         $extractDir = Join-Path $tmpRoot "extract"
         Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
@@ -302,10 +311,14 @@ if ($needsInstall -and $DownloadUrl) {
         $srcDir = $dllFile.Directory.FullName
         New-Item -ItemType Directory -Force -Path $TargetPluginDir | Out-Null
 
-        # Clean legacy 0Harmony.dll if present
-        $oldHarmony = Join-Path $TargetPluginDir "0Harmony.dll"
-        if (Test-Path $oldHarmony) {
-            Remove-Item -Path $oldHarmony -Force -ErrorAction SilentlyContinue
+        # Lock-check SE2CoopMod.dll before touching any files
+        if (Test-Path $targetDll) {
+            try {
+                $fsLock = [System.IO.File]::Open($targetDll, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+                $fsLock.Close()
+            } catch {
+                throw "SE2CoopMod.dll wird noch verwendet (SE2 laeuft?). Bitte Spiel erst komplett schliessen."
+            }
         }
 
         $filesToUpdate = @(
@@ -316,13 +329,41 @@ if ($needsInstall -and $DownloadUrl) {
             "Uninstall.ps1",
             "ANLEITUNG_FREUNDE.txt"
         )
+
+        # Backup existing files so any partial failure rolls back cleanly
+        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
         foreach ($fname in $filesToUpdate) {
-            $src = Join-Path $srcDir $fname
-            if (Test-Path $src) {
-                $dst = Join-Path $TargetPluginDir $fname
-                Copy-Item -Path $src -Destination $dst -Force
-                try { Unblock-File -Path $dst -ErrorAction SilentlyContinue } catch { }
+            $dst = Join-Path $TargetPluginDir $fname
+            if (Test-Path $dst) {
+                Copy-Item -Path $dst -Destination (Join-Path $backupDir $fname) -Force
+                $backedUpFiles += $fname
             }
+        }
+
+        # Clean legacy 0Harmony.dll if present
+        $oldHarmony = Join-Path $TargetPluginDir "0Harmony.dll"
+        if (Test-Path $oldHarmony) {
+            Remove-Item -Path $oldHarmony -Force -ErrorAction SilentlyContinue
+        }
+
+        try {
+            foreach ($fname in $filesToUpdate) {
+                $src = Join-Path $srcDir $fname
+                if (Test-Path $src) {
+                    $dst = Join-Path $TargetPluginDir $fname
+                    Copy-Item -Path $src -Destination $dst -Force
+                    try { Unblock-File -Path $dst -ErrorAction SilentlyContinue } catch { }
+                }
+            }
+        } catch {
+            Write-Host "Kopierfehler waehrend Update - stelle Backup wieder her..." -ForegroundColor Yellow
+            foreach ($fname in $backedUpFiles) {
+                $bak = Join-Path $backupDir $fname
+                if (Test-Path $bak) {
+                    Copy-Item -Path $bak -Destination (Join-Path $TargetPluginDir $fname) -Force -ErrorAction SilentlyContinue
+                }
+            }
+            throw
         }
 
         $cfgTemplate = Join-Path $srcDir "coop_config.json"

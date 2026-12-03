@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Text;
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -322,8 +324,10 @@ internal sealed class CoopUiOverlay
 					border.BorderBrush = BorderAccent;
 					break;
 				default:
-					updateStatusText.Text = (de ? "Update-Prüfung fehlgeschlagen" : "Update check failed");
-					updateStatusText.Foreground = TextMuted;
+					updateStatusText.Text = !string.IsNullOrWhiteSpace(status.ErrorMessage)
+						? status.ErrorMessage
+						: (de ? "Update-Prüfung fehlgeschlagen (Offline?)" : "Update check failed (Offline?)");
+					updateStatusText.Foreground = AccentAmber;
 					installUpdateButton.IsVisible = false;
 					checkUpdateButton.IsEnabled = true;
 					border.BorderBrush = BorderAccent;
@@ -517,6 +521,7 @@ internal sealed class CoopUiOverlay
 				ShowFeedback(de ? "Steam-Overlay nicht aktiv. Teile stattdessen den Join-Code!" : "Steam Overlay unavailable. Share the Join Code instead!", AccentAmber);
 			}
 		};
+		string lastPlayersRenderKey = string.Empty;
 		friendMarkersBtn.Click += delegate
 		{
 			bool flag = _bridge.ToggleFriendMarkers();
@@ -537,16 +542,38 @@ internal sealed class CoopUiOverlay
 		};
 		button.Click += delegate
 		{
-			try
+			button.IsEnabled = false;
+			ShowFeedback(de ? "Erstelle Diagnose-Report..." : "Creating diagnostic report...", AccentCyan);
+			_ = Task.Run(delegate
 			{
-				string text = _bridge.ExportDiagnosticReport();
-				NativeClipboard.TrySetText(text);
-				ShowFeedback(de ? ("Report auf Desktop gespeichert: " + Path.GetFileName(text)) : ("Report saved to Desktop: " + Path.GetFileName(text)));
-			}
-			catch (Exception ex)
-			{
-				ShowFeedback("Fehler beim Report: " + ex.Message, AccentRed);
-			}
+				try
+				{
+					string text = _bridge.ExportDiagnosticReport();
+					Dispatcher.UIThread.Post(delegate
+					{
+						try
+						{
+							NativeClipboard.TrySetText(text);
+							ShowFeedback(de ? ("Report auf Desktop gespeichert: " + Path.GetFileName(text)) : ("Report saved to Desktop: " + Path.GetFileName(text)));
+						}
+						catch
+						{
+						}
+						finally
+						{
+							button.IsEnabled = true;
+						}
+					});
+				}
+				catch (Exception ex)
+				{
+					Dispatcher.UIThread.Post(delegate
+					{
+						ShowFeedback("Fehler beim Report: " + ex.Message, AccentRed);
+						button.IsEnabled = true;
+					});
+				}
+			});
 		};
 		StackPanel child = new StackPanel
 		{
@@ -654,13 +681,17 @@ internal sealed class CoopUiOverlay
 				autoPauseBtn.IsVisible = false;
 				clientSaveHint.IsVisible = false;
 				playersHeader.Text = (de ? $"SPIELER (1 / {lobbySnapshot.MaxPlayers})" : $"PLAYERS (1 / {lobbySnapshot.MaxPlayers})");
-				playersListPanel.Children.Clear();
-				playersListPanel.Children.Add(new TextBlock
+				if (!string.Equals(lastPlayersRenderKey, "OFFLINE", StringComparison.Ordinal))
 				{
-					Text = (de ? "• Steam muss online sein für Co-op" : "• Steam must be online for Co-op"),
-					Foreground = TextMuted,
-					FontSize = 13.0
-				});
+					lastPlayersRenderKey = "OFFLINE";
+					playersListPanel.Children.Clear();
+					playersListPanel.Children.Add(new TextBlock
+					{
+						Text = (de ? "• Steam muss online sein für Co-op" : "• Steam must be online for Co-op"),
+						Foreground = TextMuted,
+						FontSize = 13.0
+					});
+				}
 			}
 			else
 			{
@@ -696,6 +727,16 @@ internal sealed class CoopUiOverlay
 					}
 				}
 				playersHeader.Text = (de ? $"SPIELER IN DER LOBBY ({lobbySnapshot.CurrentPlayers} / {lobbySnapshot.MaxPlayers})" : $"PLAYERS IN LOBBY ({lobbySnapshot.CurrentPlayers} / {lobbySnapshot.MaxPlayers})");
+				var sbKey = new StringBuilder(128);
+				foreach (LobbyPlayerEntry p in lobbySnapshot.Players)
+				{
+					bool warn = p.Metrics != null && (p.Metrics.PingMs > 180 || p.Metrics.QualityLocal < 0.8f);
+					sbKey.Append(p.DisplayName).Append(warn ? '!' : '.').Append('\n');
+				}
+				string newKey = lobbySnapshot.Players.Count == 0 ? "WAITING" : sbKey.ToString();
+				if (string.Equals(lastPlayersRenderKey, newKey, StringComparison.Ordinal))
+					return;
+				lastPlayersRenderKey = newKey;
 				playersListPanel.Children.Clear();
 				if (lobbySnapshot.Players.Count != 0)
 				{

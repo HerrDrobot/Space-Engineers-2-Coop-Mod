@@ -33,6 +33,8 @@ internal sealed class CoopFriendMarkers : IDisposable
 
 	private const double MinMoveDistanceMeters = 0.75;
 
+	private const double MinMoveDistanceMetersSq = MinMoveDistanceMeters * MinMoveDistanceMeters;
+
 	private const double HeadOffsetMeters = 2.15;
 
 	private static readonly ColorSRGB[] PlayerPalette = new ColorSRGB[6]
@@ -175,11 +177,15 @@ internal sealed class CoopFriendMarkers : IDisposable
 			{
 				return;
 			}
+			long gen = CoopStabilityPatches.CurrentSessionGeneration;
 			serverScene.MoveToDCS<TransformsFinalized>().OnCompleted(delegate
 			{
 				try
 				{
-					if (Volatile.Read(in _disposed) == 0 && !session.IsUnloading && serverScene == _lastServerScene)
+					if (Volatile.Read(in _disposed) == 0 &&
+						!session.IsUnloading &&
+						serverScene == _lastServerScene &&
+						gen == CoopStabilityPatches.CurrentSessionGeneration)
 					{
 						SyncFriendMarkersOnServerThread(session);
 					}
@@ -393,7 +399,7 @@ internal sealed class CoopFriendMarkers : IDisposable
 					}
 					Vector3D value4 = value3.Position;
 					Vector3D value5 = item8.Item3;
-					if (Vector3D.Distance(in value4, in value5) >= 0.15)
+					if (Vector3D.DistanceSquared(in value4, in value5) >= MinMoveDistanceMetersSq)
 					{
 						value3.Position = value5;
 					}

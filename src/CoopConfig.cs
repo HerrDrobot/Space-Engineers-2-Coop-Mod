@@ -43,9 +43,11 @@ public sealed class CoopConfig
 
     public bool FixExitCrashes { get; set; } = true;
 
-    public bool EnableMotionInterpolation { get; set; } = true;
+    public bool EnableMotionInterpolation { get; set; } = false;
 
     public bool SuppressPairingLogSpam { get; set; } = true;
+
+    public bool EnableOreDiagnostics { get; set; } = false;
 
     public bool AutoExportDesktopReportOnExit { get; set; } = false;
 
@@ -73,8 +75,8 @@ public sealed class CoopConfig
                 CoopConfig? cfg = JsonSerializer.Deserialize<CoopConfig>(json);
                 if (cfg != null)
                 {
-                    cfg.Normalize();
-                    log($"Loaded config from {path}: MaxPlayers={cfg.MaxPlayers}, Role={cfg.Role}, Visibility={cfg.DefaultLobbyVisibility}, Timeout={cfg.NetworkTimeoutSeconds}s, Buffer={cfg.NetworkBufferMB}MB, CrashShield={cfg.EnableCrashShield}, FixExitCrashes={cfg.FixExitCrashes}");
+                    cfg.Normalize(log);
+                    log($"Loaded config from {path}: MaxPlayers={cfg.MaxPlayers}, Role={cfg.Role}, Visibility={cfg.DefaultLobbyVisibility}, Timeout={cfg.NetworkTimeoutSeconds}s, Buffer={cfg.NetworkBufferMB}MB, CrashShield={cfg.EnableCrashShield}, FixExitCrashes={cfg.FixExitCrashes}, OreDiag={cfg.EnableOreDiagnostics}");
                     return cfg;
                 }
             }
@@ -85,7 +87,7 @@ public sealed class CoopConfig
         }
 
         CoopConfig def = new CoopConfig();
-        def.Normalize();
+        def.Normalize(log);
         try
         {
             var opts = new JsonSerializerOptions { WriteIndented = true };
@@ -99,7 +101,7 @@ public sealed class CoopConfig
         return def;
     }
 
-    private void Normalize()
+    internal void Normalize(Action<string>? log = null)
     {
         if (MaxPlayers < 1) MaxPlayers = 4;
         if (MaxPlayers > 8) MaxPlayers = 8;
@@ -110,16 +112,20 @@ public sealed class CoopConfig
         if (NetworkBufferMB < 2) NetworkBufferMB = 2;
         if (NetworkBufferMB > 32) NetworkBufferMB = 32;
         if (SendRateMinKB < 64) SendRateMinKB = 64;
+        if (SendRateMinKB > 8192) SendRateMinKB = 8192;
         if (SendRateMaxMB < 2) SendRateMaxMB = 2;
+        if (SendRateMaxMB > 64) SendRateMaxMB = 64;
         if (ReconnectMaxAttempts < 3) ReconnectMaxAttempts = 3;
+        if (ReconnectMaxAttempts > 30) ReconnectMaxAttempts = 30;
         if (ReconnectAttemptTimeoutSeconds < 15) ReconnectAttemptTimeoutSeconds = 15;
+        if (ReconnectAttemptTimeoutSeconds > 180) ReconnectAttemptTimeoutSeconds = 180;
         if (FriendMarkerIntervalMs < 150) FriendMarkerIntervalMs = 150;
         if (FriendMarkerIntervalMs > 2000) FriendMarkerIntervalMs = 2000;
         if (string.IsNullOrWhiteSpace(Language)) Language = "de";
-        UpdateRepo = NormalizeRepoSlug(UpdateRepo);
+        UpdateRepo = NormalizeRepoSlug(UpdateRepo, log);
     }
 
-    private static string NormalizeRepoSlug(string? raw)
+    private static string NormalizeRepoSlug(string? raw, Action<string>? log)
     {
         if (string.IsNullOrWhiteSpace(raw)) return ModInfo.DefaultRepo;
         string s = raw.Trim();
@@ -134,6 +140,10 @@ public sealed class CoopConfig
         }
         s = s.Trim('/');
         string[] parts = s.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length == 2 ? $"{parts[0]}/{parts[1]}" : ModInfo.DefaultRepo;
+        if (parts.Length == 2)
+            return $"{parts[0]}/{parts[1]}";
+
+        log?.Invoke($"[Config] Invalid UpdateRepo '{raw}', using default '{ModInfo.DefaultRepo}'.");
+        return ModInfo.DefaultRepo;
     }
 }

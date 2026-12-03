@@ -38,7 +38,7 @@ internal sealed class FixedChildRefSerializer : IJsonSerializer<ProjectionSource
 
 	public void Serialize(ref BinarySerializationContext destination, in ProjectionSourceComponent.ChildRef value, SerializerFlags flags = SerializerFlags.None)
 	{
-		int num = Math.Clamp(value.Depth, 0, 3);
+		int num = ValidateDepth(value.Depth, "binary serialize");
 		destination.Writer.WriteByte((byte)num);
 		for (int i = 0; i < num; i++)
 		{
@@ -60,7 +60,7 @@ internal sealed class FixedChildRefSerializer : IJsonSerializer<ProjectionSource
 
 	public void DeserializeInto(ref BinaryDeserializationContext source, ref ProjectionSourceComponent.ChildRef value, SerializerFlags flags = SerializerFlags.None)
 	{
-		int num = Math.Clamp((int)source.Reader.Read<byte>(), 0, 3);
+		int num = ValidateDepth(source.Reader.Read<byte>(), "binary deserialize");
 		if (num == 0)
 		{
 			value = default(ProjectionSourceComponent.ChildRef);
@@ -101,7 +101,7 @@ internal sealed class FixedChildRefSerializer : IJsonSerializer<ProjectionSource
 	public void Serialize(ref JsonSerializationContext destination, in ProjectionSourceComponent.ChildRef value, SerializerFlags flags = SerializerFlags.None)
 	{
 		destination.Writer.WriteStartObject();
-		int num = Math.Clamp(value.Depth, 0, 3);
+		int num = ValidateDepth(value.Depth, "JSON serialize");
 		destination.Writer.WriteNumber("Depth", num);
 		for (int i = 0; i < num; i++)
 		{
@@ -118,38 +118,69 @@ internal sealed class FixedChildRefSerializer : IJsonSerializer<ProjectionSource
 	public void DeserializeInto(ref JsonDeserializationContext source, ref ProjectionSourceComponent.ChildRef value, SerializerFlags flags = SerializerFlags.None)
 	{
 		int num = 0;
+		bool hasDepth = false;
 		Span<int> span = stackalloc int[3];
+		Span<bool> seenIndices = stackalloc bool[3];
 		source.AssertTokenAndRead(JsonTokenType.StartObject);
 		while (source.Reader.TokenType == JsonTokenType.PropertyName)
 		{
-			string text = source.Reader.GetString();
+			string? text = source.Reader.GetString();
 			source.Reader.Read();
 			switch (text)
 			{
 			case "Depth":
-				num = Math.Clamp(source.Reader.GetInt32(), 0, 3);
+				if (hasDepth)
+					throw new SerializationException("Duplicate 'Depth' property in ChildRef JSON payload.");
+				hasDepth = true;
+				num = ValidateDepth(source.Reader.GetInt32(), "JSON deserialize");
 				source.Reader.Read();
 				break;
 			case "H0":
+				if (seenIndices[0])
+					throw new SerializationException("Duplicate 'H0' property in ChildRef JSON payload.");
+				seenIndices[0] = true;
 				span[0] = source.Reader.GetInt32();
 				source.Reader.Read();
 				break;
 			case "H1":
+				if (seenIndices[1])
+					throw new SerializationException("Duplicate 'H1' property in ChildRef JSON payload.");
+				seenIndices[1] = true;
 				span[1] = source.Reader.GetInt32();
 				source.Reader.Read();
 				break;
 			case "H2":
+				if (seenIndices[2])
+					throw new SerializationException("Duplicate 'H2' property in ChildRef JSON payload.");
+				seenIndices[2] = true;
 				span[2] = source.Reader.GetInt32();
 				source.Reader.Read();
 				break;
 			default:
-				source.Reader.Skip();
-				source.Reader.Read();
-				break;
+				throw new SerializationException($"Unexpected property '{text}' in ChildRef JSON payload.");
 			}
 		}
 		source.AssertTokenAndRead(JsonTokenType.EndObject);
+		if (!hasDepth)
+			throw new SerializationException("Missing 'Depth' property in ChildRef JSON payload.");
+		for (int i = 0; i < num; i++)
+		{
+			if (!seenIndices[i])
+				throw new SerializationException($"Missing 'H{i}' property for ChildRef depth {num} in JSON payload.");
+		}
+		for (int i = num; i < 3; i++)
+		{
+			if (seenIndices[i])
+				throw new SerializationException($"Out-of-bounds 'H{i}' property for ChildRef depth {num} in JSON payload.");
+		}
 		value = ((num == 0) ? default(ProjectionSourceComponent.ChildRef) : new ProjectionSourceComponent.ChildRef(span.Slice(0, num)));
+	}
+
+	private static int ValidateDepth(int depth, string context)
+	{
+		if (depth < 0 || depth > 3)
+			throw new SerializationException($"Invalid ChildRef depth {depth} during {context} (valid range: 0..3).");
+		return depth;
 	}
 
 	public void DeserializeInto(ref JsonDeserializationContext source, ref object? value, SerializerFlags flags = SerializerFlags.None)

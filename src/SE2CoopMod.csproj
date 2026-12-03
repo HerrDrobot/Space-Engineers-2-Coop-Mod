@@ -6,14 +6,19 @@
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>2.2.4.0</Version>
-    <AssemblyVersion>2.2.4.0</AssemblyVersion>
-    <FileVersion>2.2.4.0</FileVersion>
+    <Version>2.3.0.0</Version>
+    <AssemblyVersion>2.3.0.0</AssemblyVersion>
+    <FileVersion>2.3.0.0</FileVersion>
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>bin\Release\</OutputPath>
+    <SE2GameDir Condition="'$(SE2GameDir)' == '' and '$(SE2_GAME_DIR)' != ''">$(SE2_GAME_DIR)</SE2GameDir>
     <SE2GameDir Condition="'$(SE2GameDir)' == ''">F:\SteamLibrary\steamapps\common\SpaceEngineers2\Game2</SE2GameDir>
   </PropertyGroup>
+
+  <Target Name="ValidateSE2GameDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(SE2GameDir)\VRage.Library.dll')" Text="SE2GameDir '$(SE2GameDir)' does not contain VRage.Library.dll. Set SE2_GAME_DIR or pass -p:SE2GameDir=&quot;...&quot;." />
+  </Target>
 
   <ItemGroup>
     <Reference Include="VRage.Library">

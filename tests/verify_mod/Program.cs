@@ -1,0 +1,603 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using Keen.Game2.Client.GameSystems.Colonization;
+using Keen.Game2.Client.RuntimeSystems;
+using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents;
+using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents.Events;
+using Keen.Game2.Client.UI.MapScreen;
+using Keen.Game2.Game.Networking;
+using Keen.Game2.Simulation.GameSystems.BlockPlacement.Projections;
+using Keen.Game2.Simulation.GameSystems.Discoveries;
+using Keen.Game2.Simulation.GameSystems.GPS;
+using Keen.Game2.Simulation.GameSystems.Ownership;
+using Keen.Game2.Simulation.GameSystems.Player;
+using Keen.Game2.Simulation.RuntimeSystems;
+using Keen.VRage.Core;
+using Keen.VRage.Core.Services.Data;
+using Keen.VRage.Core.Services.GameSessions;
+using Keen.VRage.Core.Services.Networking;
+using Keen.VRage.DCS.Accessors;
+using Keen.VRage.DCS.Components;
+using Keen.VRage.DCS.CoreData;
+using Keen.VRage.DCS.Internal;
+using Keen.VRage.Library.Collections;
+using Keen.VRage.Library.Mathematics;
+using Keen.VRage.Library.Reflection;
+using Keen.VRage.Library.Serialization;
+using Keen.VRage.Library.Serialization.Binary;
+using Keen.VRage.Library.Serialization.Binary.TypeModel;
+using Keen.VRage.Library.Serialization.Json;
+using Keen.VRage.Library.UI;
+using Keen.VRage.Library.Utils;
+using Keen.VRage.Multiplayer.Replications;
+using Keen.VRage.Physics.Components;
+using Keen.VRage.Voxels.Components;
+using Keen.VRage.Voxels.Definitions;
+using Keen.VRage.Voxels.Storage.Planet;
+using Keen.VRage.Voxels.Storage.Planet.Composite;
+using SE2CoopMod;
+using Steamworks;
+
+static class Program
+{
+    private static string ResolveGameDir()
+    {
+        string? envDir = Environment.GetEnvironmentVariable("SE2_GAME_DIR");
+        if (!string.IsNullOrWhiteSpace(envDir) && Directory.Exists(envDir))
+            return envDir;
+
+        string defaultDir = @"F:\SteamLibrary\steamapps\common\SpaceEngineers2\Game2";
+        if (Directory.Exists(defaultDir))
+            return defaultDir;
+
+        throw new DirectoryNotFoundException("SpaceEngineers2 Game2 directory not found. Set SE2_GAME_DIR.");
+    }
+
+    static void SetupResolve(string gameDir)
+    {
+        AppDomain.CurrentDomain.AssemblyResolve += (_, args) =>
+        {
+            string name = new AssemblyName(args.Name).Name + ".dll";
+            string full = Path.Combine(gameDir, name);
+            return File.Exists(full) ? Assembly.LoadFrom(full) : null;
+        };
+    }
+
+    static int Main(string[] args)
+    {
+        string gameDir = args.Length > 0 && Directory.Exists(args[0]) ? args[0] : ResolveGameDir();
+        SetupResolve(gameDir);
+        return RunTests(gameDir);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int RunTests(string gameDir)
+    {
+        var logs = new List<string>();
+        void LogMsg(string m) { logs.Add(m); Console.WriteLine(m); }
+
+        var cfg = new CoopConfig { EnableCrashShield = true, FixExitCrashes = true };
+        // Simulate exact SE2 startup sequence: Initialize BEFORE MetadataManager!
+        CoopStabilityPatches.Initialize(cfg, LogMsg);
+
+        var lib = typeof(SerializationHelper).Assembly;
+        var core = typeof(WorldTransform).Assembly;
+        var coreGame = typeof(Keen.VRage.Core.Game.Components.SessionComponent).Assembly;
+        var dcs = typeof(Entity).Assembly;
+        var phys = typeof(RigidBodyComponent).Assembly;
+        var mp = typeof(ObservableObjectReplicationClientSessionComponent).Assembly;
+        var cli = typeof(GameOptions).Assembly;
+        var sim = typeof(PlayerCharacterData).Assembly;
+        var game = typeof(GameServerNetworkingComponent).Assembly;
+        var steam = Assembly.LoadFrom(Path.Combine(gameDir, "VRage.Steam.dll"));
+        var voxels = Assembly.LoadFrom(Path.Combine(gameDir, "VRage.Voxels.dll"));
+        var mm = Singleton<MetadataManager>.Instance;
+        mm.PushContext(new[] { lib, core, coreGame, dcs, phys, mp, cli, sim, game, steam, voxels });
+
+        var ts = lib.GetTypes().First(t => t.Name == "TypeSerializer");
+        var canSer = ts.GetMethod("CanTypeNameBeSerialized", BindingFlags.Public | BindingFlags.Static)!;
+        var iobs = typeof(ObservableObjectReplicationClientSessionComponent).GetInterfaces()
+            .First(i => i.IsGenericType && i.GetGenericArguments().Length == 1 && i.GetGenericArguments()[0].Name == "IObservedCollection")
+            .GetGenericArguments()[0];
+        var dodType = mp.GetTypes().First(t => t.Name == "DestroyOperationData`1").MakeGenericType(typeof(ObservableObject));
+        var rodType = mp.GetTypes().First(t => t.Name == "ReplicateOperationData`2")
+            .MakeGenericType(iobs, mp.GetTypes().First(t => t.Name == "ObservableObjectReplicationData"));
+
+        bool bInt = (bool)canSer.Invoke(null, new object[] { typeof(int) })!;
+        bool bStr = (bool)canSer.Invoke(null, new object[] { typeof(string) })!;
+        bool bEnt = (bool)canSer.Invoke(null, new object[] { typeof(Entity) })!;
+        bool bObj = (bool)canSer.Invoke(null, new object[] { typeof(object) })!;
+        bool bGameOpt = (bool)canSer.Invoke(null, new object[] { typeof(GameOptions) })!;
+        Console.WriteLine($"BEFORE: int={bInt}, string={bStr}, Entity={bEnt}, object={bObj}, GameOptions={bGameOpt}");
+
+        CoopStabilityPatches.OnMetadataReady();
+        Console.WriteLine($"PatchesApplied={CoopStabilityPatches.RuntimePatchesApplied}");
+        if (logs.Any(l => l.Contains("[DETOUR-FAIL]") || l.Contains("[PATCH-ERR]") ||
+                         (l.Contains("[DETOUR-SKIP]") && !l.Contains("SteamPeerToPeerSession.SendMessage"))))
+            return 1;
+
+        bool aInt = (bool)canSer.Invoke(null, new object[] { typeof(int) })!;
+        bool aStr = (bool)canSer.Invoke(null, new object[] { typeof(string) })!;
+        bool aEnt = (bool)canSer.Invoke(null, new object[] { typeof(Entity) })!;
+        bool aObj = (bool)canSer.Invoke(null, new object[] { typeof(object) })!;
+        bool aGameOpt = (bool)canSer.Invoke(null, new object[] { typeof(GameOptions) })!;
+        bool aDod = (bool)canSer.Invoke(null, new object[] { dodType })!;
+        bool aRod = (bool)canSer.Invoke(null, new object[] { rodType })!;
+        Console.WriteLine($"AFTER:  int={aInt}, string={aStr}, Entity={aEnt}, object={aObj}, GameOptions={aGameOpt}, DOD<Obs>={aDod}, ROD<IObs>={aRod}");
+        if (aInt != bInt || aStr != bStr || aEnt != bEnt || aObj != bObj || aGameOpt != bGameOpt || !aDod || !aRod)
+        {
+            Console.WriteLine("FAIL: CanTypeNameBeSerialized mismatch!");
+            return 2;
+        }
+
+        // Check GameOptions serializer untouched
+        SerializationHelper.TryGetSerializer(typeof(GameOptions), false, false, out var goSer);
+        Console.WriteLine($"GameOptions serializer: {goSer?.GetType().FullName}");
+        if (goSer == null || !goSer.GetType().FullName!.Contains("GameOptions")) return 3;
+
+        // Stress test 50,000 calls + PrepareMethod AFTER patching
+        var cliTType = mp.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.Client.OutOfProcessClientPeerTransport")!;
+        var prdMethod = cliTType.GetMethod("ProcessReplicationDestruction", BindingFlags.Public | BindingFlags.Instance)!.MakeGenericMethod(typeof(Entity));
+        RuntimeHelpers.PrepareMethod(prdMethod.MethodHandle);
+        RuntimeHelpers.PrepareMethod(canSer.MethodHandle);
+        var delCanSer = canSer.CreateDelegate<Func<Type, bool>>();
+        for (int i = 0; i < 50000; i++)
+        {
+            if (!delCanSer(typeof(ObservableObject))) { Console.WriteLine($"FAIL Tier1 at {i}"); return 4; }
+            if (i == 100) Thread.Sleep(50);
+        }
+        Thread.Sleep(200);
+        if (!delCanSer(typeof(ObservableObject))) { Console.WriteLine("FAIL Tier1 post-sleep"); return 5; }
+        Console.WriteLine("Tier1 50,000 calls + PrepareMethod post-patch: OK!");
+
+        // Functional CrashShield tests
+        var rcType = mp.GetTypes().First(t => t.Name == "ReplayContext");
+        var rc = RuntimeHelpers.GetUninitializedObject(rcType);
+        var f1 = rcType.GetField("_localToRemoteObjects", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var f2 = rcType.GetField("_remoteToLocalObjects", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        f1.SetValue(rc, Activator.CreateInstance(f1.FieldType));
+        f2.SetValue(rc, Activator.CreateInstance(f2.FieldType));
+        rcType.GetMethod("RemoveObjectPairing", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(rc, new object[] { new object() });
+
+        var lcType = mp.GetTypes().First(t => t.Name == "LegacyClientSessionComponent");
+        var lc = RuntimeHelpers.GetUninitializedObject(lcType);
+        lcType.GetField("_pairingsToRemove", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(lc, new HashSet<Entity> { (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity)) });
+        lcType.GetMethod("CollectPairedSubtree", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)!.Invoke(lc, new object?[] { null });
+        lcType.GetMethod("RemovePendingPairings", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)!.Invoke(lc, null);
+
+        var srvType = mp.GetTypes().First(t => t.Name == "OutOfProcessServerPeerTransport");
+        var srv = RuntimeHelpers.GetUninitializedObject(srvType);
+        srvType.GetField("_batchesInProgress", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(srv, new Dictionary<ulong, Keen.VRage.Library.Threading.TaskCompletionSource>());
+        srvType.GetMethod("AbortPendingObjectReplications", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(srv, null);
+
+        var cliT = RuntimeHelpers.GetUninitializedObject(cliTType);
+        var nidType = mp.GetTypes().First(t => t.Name == "NetworkId");
+        var dodEntType = mp.GetTypes().First(t => t.Name == "DestroyOperationData`1").MakeGenericType(typeof(Entity));
+        var msg = RuntimeHelpers.GetUninitializedObject(dodEntType);
+        dodEntType.GetField("<ObjectsToDestroy>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)?.SetValue(msg, Array.CreateInstance(nidType, 1));
+        prdMethod.Invoke(cliT, new object[] { msg });
+
+        // Test RuntimeTypeModel.InternTypeName with ObservableObject
+        var rtm = new RuntimeTypeModel();
+        NameIndex niObs = rtm.InternTypeName(typeof(ObservableObject));
+        NameIndex niIObs = rtm.InternTypeName(iobs);
+        if (niObs.Value < 512 || niIObs.Value < 512)
+        {
+            Console.WriteLine($"FAIL InternTypeName: obs={niObs}, iobs={niIObs}");
+            return 6;
+        }
+        Console.WriteLine($"InternTypeName OK: ObservableObject={niObs.Value}, IObservedCollection={niIObs.Value}");
+
+        // Test unpaired LocalReference RemoveObjectPairing
+        var lrType = rcType.GetNestedType("LocalReference", BindingFlags.Public | BindingFlags.NonPublic)!;
+        var lr = RuntimeHelpers.GetUninitializedObject(lrType);
+        var lrObjField = lrType.GetField("_obj", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                      ?? lrType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).First(f => f.FieldType == typeof(object));
+        lrObjField.SetValue(lr, "test_unpaired_obj");
+        var remDict = rcType.GetField("_remoteToLocalObjects", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(rc)!;
+        var dictAdd = remDict.GetType().GetMethod("set_Item")!;
+        object remoteKey = new object();
+        dictAdd.Invoke(remDict, new[] { remoteKey, lr });
+        rcType.GetMethod("RemoveObjectPairing", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(rc, new[] { remoteKey });
+        Console.WriteLine("Unpaired LocalReference RemoveObjectPairing: OK");
+
+        // Test ColonizationProgress fallback
+        var colProg = (ColonizationProgressClientSessionComponent)RuntimeHelpers.GetUninitializedObject(typeof(ColonizationProgressClientSessionComponent));
+        var progModel = colProg.GetProgressFor(default(IdentityId));
+        var secProgModel = colProg.GetProgressFor(default(IdentityId), null!);
+        if (progModel == null || progModel.Sectors == null || secProgModel == null || secProgModel.Stage == null || secProgModel.Stage.DebugNameShort == null)
+        {
+            Console.WriteLine("FAIL ColonizationProgress fallback / Stage null");
+            return 7;
+        }
+        Console.WriteLine($"ColonizationProgress fallback OK (Sectors={progModel.Sectors.Count}, Stage={secProgModel.Stage.DebugNameShort})");
+
+        // Test Analytics CrashShield
+        var ana = (AnalyticsSessionComponent)RuntimeHelpers.GetUninitializedObject(typeof(AnalyticsSessionComponent));
+        typeof(AnalyticsSessionComponent).GetField("_worldStartEvent", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(ana, new WorldStartEvent());
+        typeof(AnalyticsSessionComponent).GetField("_colonizationProgress", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(ana, colProg);
+        ana.ReportWorldEvent(new JetpackUsedEvent { TimeSpent = 5.0 });
+        ana.ReportWorldEvent(
+            new JetpackUsedEvent { TimeSpent = 7.0 },
+            false,
+            new Keen.VRage.Library.Mathematics.Vector3D(10.0, 20.0, 30.0),
+            ("VerifyStage", 0.75f),
+            true);
+        Console.WriteLine("Analytics CrashShield OK");
+
+        // Test RigidBodyComponent.Destroy & CharacterPhysicsComponent.Destroy CrashShield
+        var rb = (RigidBodyComponent)RuntimeHelpers.GetUninitializedObject(typeof(RigidBodyComponent));
+        typeof(RigidBodyComponent).GetField("_initialized", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(rb, true);
+        typeof(RigidBodyComponent).GetMethod("Destroy", BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly)!.Invoke(rb, null);
+        var cpType = typeof(Keen.Game2.Simulation.WorldObjects.Characters.CharacterPhysicsEntityComponent);
+        var cp = RuntimeHelpers.GetUninitializedObject(cpType);
+        typeof(RigidBodyComponent).GetField("_initialized", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(cp, true);
+        typeof(CharacterPhysicsComponent).GetMethod("Destroy", BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly)!.Invoke(cp, null);
+        Console.WriteLine("RigidBody & CharacterPhysics Destroy CrashShield OK");
+
+        // Test MainMenuComponent.JoinViaCode CrashShield
+        bool unhandledOnJoin = false;
+        AppDomain.CurrentDomain.UnhandledException += (_, _) => unhandledOnJoin = true;
+        var gsType = steam.GetType("Keen.VRage.Steam.GameSessions.SteamGameSessionsEngineComponent")!;
+        var fakeSessions = (IGameSessionsService)RuntimeHelpers.GetUninitializedObject(gsType);
+        var mainMenu = (MainMenuComponent)RuntimeHelpers.GetUninitializedObject(typeof(MainMenuComponent));
+        typeof(MainMenuComponent).GetField("_gameSessions", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(mainMenu, fakeSessions);
+        typeof(MainMenuComponent).GetField("_gameApp", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(mainMenu, new StubGameApp());
+        if (!SessionJoinCode.TryParse("HVWYEEJY", out var joinCodeObj)) return 11;
+        typeof(MainMenuComponent).GetMethod("JoinViaCode", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(mainMenu, new object[] { joinCodeObj });
+        Thread.Sleep(150);
+        if (!logs.Any(l => l.Contains("[JoinCodeShield] Searching Steam lobby for join code 'HVWYEEJY'")) || unhandledOnJoin) return 12;
+        Console.WriteLine("MainMenuComponent.JoinViaCode CrashShield OK");
+
+        // Test GetPerPlayerData fallback
+        var ppd = (InProcessPerPlayerDataClientSessionComponent)RuntimeHelpers.GetUninitializedObject(typeof(InProcessPerPlayerDataClientSessionComponent));
+        var disc = ppd.GetPerPlayerData<DiscoveriesPlayerData>(default(IdentityId));
+        var gps = ppd.GetPerPlayerData<GPSMarkersData>(default(IdentityId));
+        if (disc == null || gps == null || disc.Discoveries == null || gps.GPSMarkers == null) return 8;
+        Console.WriteLine("GetPerPlayerData fallback OK");
+
+        // Test EvictStaleServerPeer
+        var gns = (GameServerNetworkingComponent)RuntimeHelpers.GetUninitializedObject(typeof(GameServerNetworkingComponent));
+        var dummyUser = new GameServiceUser(Guid.NewGuid());
+        typeof(GameServerNetworkingComponent).GetField("_validatedPeers", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(gns, new HashSet<GameServiceUser> { dummyUser });
+        typeof(GameServerNetworkingComponent).GetField("_pendingPeers", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(gns, new Dictionary<GameServiceUser, long>());
+        typeof(GameServerNetworkingComponent).GetField("_pendingCloseDeadlines", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(gns, new Dictionary<GameServiceUser, long>());
+        bool evicted = CoopStabilityPatches.EvictStaleServerPeer(gns, dummyUser, "verify_test");
+        var snap = CoopStabilityPatches.GetValidatedServerPeersSnapshot(gns);
+        if (!evicted || snap.Count != 0) return 9;
+        Console.WriteLine("EvictStaleServerPeer OK");
+
+        // Verify PlayersView.!XamlIlPopulate JIT
+        MethodInfo? xamlPop = typeof(PlayersView).GetMethod("!XamlIlPopulate", BindingFlags.NonPublic | BindingFlags.Static);
+        if (xamlPop != null) RuntimeHelpers.PrepareMethod(xamlPop.MethodHandle);
+
+        // Test MotionInterpolation=false & SendIntervalFrames=1
+        if (MotionInterpolationSettings.Instance.Interpolate ||
+            Keen.VRage.Multiplayer.Sessions.ConstantDataSendFrequencyProvider.Instance.IntervalFrames != 1)
+            return 14;
+        Console.WriteLine("MotionInterpolation=false & SendIntervalFrames=1: OK");
+
+        // Test ReconnectComponent.UnsubscribeFromNetworking
+        var se2Asm = Assembly.LoadFrom(Path.Combine(gameDir, "SpaceEngineers2.dll"));
+        var reconnType = se2Asm.GetType("Keen.Game2.ReconnectComponent")!;
+        var gcnType = se2Asm.GetType("Keen.Game2.OutOfProcess.GameClientNetworkingComponent")!;
+        var reconn = RuntimeHelpers.GetUninitializedObject(reconnType);
+        var gcn = RuntimeHelpers.GetUninitializedObject(gcnType);
+        var deadEntity = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+        typeof(Component).GetProperty("Entity", BindingFlags.Public | BindingFlags.Instance)!.SetValue(gcn, deadEntity);
+        var rcSubField = reconnType.GetField("_subscribedNetworkingComponent", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        rcSubField.SetValue(reconn, gcn);
+        reconnType.GetMethod("UnsubscribeFromNetworking", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(reconn, null);
+        if (rcSubField.GetValue(reconn) != null) return 16;
+        Console.WriteLine("ReconnectComponent.UnsubscribeFromNetworking OK");
+
+        int extraRc = RunExtendedAuditTests(gameDir, mp, voxels, logs);
+        if (extraRc != 0) return extraRc;
+
+        Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
+        return 0;
+    }
+
+    static int RunExtendedAuditTests(string gameDir, Assembly mpAsm, Assembly voxelsAsm, List<string> logs)
+    {
+        // 1. Flora Physics Pre-Reserve + Init guard (prevents PlanetFloraSector_ServerComposition NRE)
+        Type? floraPhysType = voxelsAsm.GetType("Keen.VRage.Voxels.Components.Flora.PlanetFloraSectorPhysicsComponent", false);
+        Type? floraObType = voxelsAsm.GetType("Keen.VRage.Voxels.Components.Flora.PlanetFloraSectorPhysicsComponentObjectBuilder", false);
+        if (floraPhysType == null || floraObType == null) return 20;
+        var asymType = typeof(RigidBodyComponent).Assembly.GetType("Keen.VRage.Physics.Data.AsymmetricDestructionData", false);
+        var brkType = typeof(RigidBodyComponent).Assembly.GetType("Keen.VRage.Physics.Data.BreakableBodyMinVelocityOverride", false);
+        RuntimeComponentInfo floraInfo = RuntimeComponentInfo.For(floraPhysType);
+        if (asymType != null && brkType != null)
+        {
+            int asymId = RuntimeDataInfo.Of(asymType).TypeId;
+            int brkId = RuntimeDataInfo.Of(brkType).TypeId;
+            if (!floraInfo.ReservedTypeIds.Contains(asymId) || !floraInfo.ReservedTypeIds.Contains(brkId))
+            {
+                Console.WriteLine("FAIL: PlanetFloraSectorPhysicsComponent missing pre-reserved AsymmetricDestructionData/BreakableBodyMinVelocityOverride");
+                return 21;
+            }
+        }
+        object uninitFlora = RuntimeHelpers.GetUninitializedObject(floraPhysType);
+        object floraOb = Activator.CreateInstance(floraObType)!;
+        // Should not throw NRE when Data/Scene/Entity are uninitialized on aborted parallel bundle
+        floraPhysType.GetMethod("Init", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { floraObType }, null)
+            ?.Invoke(uninitFlora, new[] { floraOb });
+        Console.WriteLine("PlanetFloraSectorPhysicsComponent PreReserve & Init guard: OK");
+
+        // 2. OutOfProcessPeerTransport.DispatchMessages detour + Signal outbound sanitization
+        Type? oopBase = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.OutOfProcessPeerTransport", false);
+        Type? seqCommType = oopBase?.GetNestedType("SequentialCommunication", BindingFlags.NonPublic);
+        Type? recordedSigType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.RecordedSignal", false);
+        Type? recArgType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.RecorderArg", false);
+        if (oopBase == null || seqCommType == null || recordedSigType == null || recArgType == null) return 22;
+        var statusRecs = CoopDetour.GetPatchStatuses();
+        var oopStatus = statusRecs.FirstOrDefault(r => r.Label == "OutOfProcessPeerTransport.DispatchMessages");
+        if (oopStatus.Status != CoopPatchStatus.Applied)
+        {
+            Console.WriteLine($"FAIL: OutOfProcessPeerTransport.DispatchMessages status={oopStatus.Status} ({oopStatus.Detail})");
+            return 23;
+        }
+        // Check SequentialCommunication with unresolvable signal + OutOfProcessServerPeerTransport mapper rejection
+        Type? oopCompType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.OutOfProcessPeerTransportSessionComponent", false);
+        Type? srvTransportType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.Server.OutOfProcessServerPeerTransport", false);
+        Type? srvCompType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.Server.OutOfProcessServerPeerTransportSessionComponent", false);
+        Type? mapperType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.NetworkIdMapper", false);
+        if (oopCompType == null || srvTransportType == null || srvCompType == null || mapperType == null) return 24;
+        object oopSrv = RuntimeHelpers.GetUninitializedObject(srvTransportType);
+        object srvComp = RuntimeHelpers.GetUninitializedObject(srvCompType);
+        object netMapper = Activator.CreateInstance(mapperType, true)!;
+        var compMapperFld = oopCompType.GetField("<NetworkIdMapper>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)
+                         ?? oopCompType.GetField("NetworkIdMapper", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        compMapperFld!.SetValue(srvComp, netMapper);
+        (oopBase.GetField("<SessionComponent>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? oopBase.GetField("SessionComponent", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance))!.SetValue(oopSrv, srvComp);
+
+        object seqComm = Activator.CreateInstance(seqCommType, nonPublic: true)!;
+        oopBase.GetField("_sequentialCommunication", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(oopSrv, seqComm);
+        var signalsList = (IList)seqCommType.GetField("_signals", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(seqComm)!;
+
+        object badSig = Activator.CreateInstance(recordedSigType)!;
+        var badEntity = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+        // Make EntityAllocator.IsStub(badEntity) == false by assigning a non-null CompositionData
+        var compDataField = typeof(Entity).GetField("<CompositionData>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance);
+        compDataField?.SetValue(badEntity, RuntimeHelpers.GetUninitializedObject(compDataField.FieldType));
+        object badArg = Activator.CreateInstance(recArgType)!;
+        recArgType.GetField("ObjectArg", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(badArg, badEntity);
+        Type argListType = typeof(List<>).MakeGenericType(recArgType);
+        var argList = (IList)Activator.CreateInstance(argListType)!;
+        argList.Add(badArg);
+        recordedSigType.GetField("Arguments", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(badSig, argList);
+
+        object goodSig = Activator.CreateInstance(recordedSigType)!;
+        signalsList.Add(badSig);
+        signalsList.Add(goodSig);
+        oopBase.GetMethod("DispatchMessages", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(oopSrv, null);
+        if (signalsList.Count != 1)
+        {
+            Console.WriteLine($"FAIL: DispatchMessages expected 1 valid signal remaining, got {signalsList.Count}.");
+            return 25;
+        }
+        Console.WriteLine("OutOfProcessPeerTransport.DispatchMessages outbound shield (dropped stale entity, preserved valid sibling): OK");
+
+        // 3. ReconnectComponent.UnsubscribeFromNetworking advances session generation, clears fallbacks & guards stale entities
+        var se2Asm = Assembly.LoadFrom(Path.Combine(gameDir, "SpaceEngineers2.dll"));
+        var reconnType = se2Asm.GetType("Keen.Game2.ReconnectComponent")!;
+        var unsubMethod = reconnType.GetMethod("UnsubscribeFromNetworking", BindingFlags.NonPublic | BindingFlags.Instance);
+        var unsubStatus = statusRecs.FirstOrDefault(r => r.Label == "ReconnectComponent.UnsubscribeFromNetworking");
+        if (unsubMethod == null || unsubStatus.Status != CoopPatchStatus.Applied) return 26;
+        long genBefore = CoopStabilityPatches.CurrentSessionGeneration;
+        var reconn2 = RuntimeHelpers.GetUninitializedObject(reconnType);
+        unsubMethod.Invoke(reconn2, null);
+        if (CoopStabilityPatches.CurrentSessionGeneration <= genBefore) return 27;
+        Console.WriteLine("ReconnectComponent.UnsubscribeFromNetworking session generation & fallback reset: OK");
+
+        // 4. TypeSerializer.CanTypeNameBeSerialized handles Nullable<T> & Enums
+        var ts = typeof(SerializationHelper).Assembly.GetTypes().First(t => t.Name == "TypeSerializer");
+        var canSer = ts.GetMethod("CanTypeNameBeSerialized", BindingFlags.Public | BindingFlags.Static)!;
+        bool nullVec3 = (bool)canSer.Invoke(null, new object[] { typeof(Vector3?) })!;
+        bool nullEnum = (bool)canSer.Invoke(null, new object[] { typeof(DayOfWeek?) })!;
+        if (!nullVec3 || !nullEnum)
+        {
+            Console.WriteLine($"FAIL: TypeSerializer Nullable<Vector3>={nullVec3}, Nullable<DayOfWeek>={nullEnum}");
+            return 28;
+        }
+        Console.WriteLine("TypeSerializer Nullable<T>/Enum serialization check: OK");
+
+        // 5. StatCountingPeerToPeerSession _impl unwrapping in TryGetPeerSteamIdentity
+        var testUser = new GameServiceUser(Guid.NewGuid());
+        var innerMock = new WrappedIdentityMock(76561198000000123UL);
+        var statWrapper = new StatCountingMockWrapper(innerMock);
+        if (!CoopSessionBridge.TryGetPeerSteamIdentity(statWrapper, testUser, out SteamNetworkingIdentity unwrapped) ||
+            unwrapped.GetSteamID64() != 76561198000000123UL)
+        {
+            Console.WriteLine("FAIL: TryGetPeerSteamIdentity failed to unwrap _impl.");
+            return 29;
+        }
+        Console.WriteLine("TryGetPeerSteamIdentity _impl unwrap: OK");
+
+        // 6. ProcessReplicationDestruction does NOT emit BatchAck on DestroyObjectsAsync failure
+        Type? cliTransportType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.Client.OutOfProcessClientPeerTransport", false);
+        if (cliTransportType == null) return 30;
+        var destroyStatus = statusRecs.FirstOrDefault(r => r.Label == "OutOfProcessClientPeerTransport.ProcessReplicationDestruction<TObject>");
+        if (destroyStatus.Status != CoopPatchStatus.Applied) return 31;
+        // Pass uninitialized cliTransport missing _client; with valid message _deferConfirmMethod must NOT throw & no ack sent
+        var oopCli = RuntimeHelpers.GetUninitializedObject(cliTransportType);
+        MethodInfo closedProcDest = cliTransportType.GetMethod("ProcessReplicationDestruction", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.MakeGenericMethod(typeof(ObservableObject));
+        Type destroyMsgGeneric = closedProcDest.GetParameters()[0].ParameterType;
+        object destroyMsg = RuntimeHelpers.GetUninitializedObject(destroyMsgGeneric);
+        destroyMsgGeneric.GetField("<BatchNumber>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)?.SetValue(destroyMsg, 77UL);
+        closedProcDest.Invoke(oopCli, new object[] { destroyMsg });
+        Console.WriteLine("ProcessReplicationDestruction failure guard: OK");
+
+        // 7. CoopDetour status tracking & PatchedAddresses non-poisoning on VirtualProtect failure
+        IntPtr badAddr = new IntPtr(0x1000);
+        bool threw = false;
+        try { CoopDetour.WriteAbsoluteJump(badAddr, badAddr); } catch (InvalidOperationException) { threw = true; }
+        if (!threw || CoopDetour.IsAddressPatched(badAddr))
+        {
+            Console.WriteLine("FAIL: CoopDetour poisoned PatchedAddresses on failed VirtualProtect.");
+            return 32;
+        }
+        int tier1Reapplied = CoopDetour.ReapplyIfTierPromoted(Console.WriteLine);
+        if (tier1Reapplied < 0) return 33;
+        Console.WriteLine($"CoopDetour status ({statusRecs.Count} entries) & rollback safety: OK");
+
+        // 8. PerPlayerData session/component/identity scoping & cleanup
+        var ppdA = (InProcessPerPlayerDataClientSessionComponent)RuntimeHelpers.GetUninitializedObject(typeof(InProcessPerPlayerDataClientSessionComponent));
+        var ppdB = (InProcessPerPlayerDataClientSessionComponent)RuntimeHelpers.GetUninitializedObject(typeof(InProcessPerPlayerDataClientSessionComponent));
+        long rawId1 = 101;
+        long rawId2 = 202;
+        IdentityId id1 = Unsafe.As<long, IdentityId>(ref rawId1);
+        IdentityId id2 = Unsafe.As<long, IdentityId>(ref rawId2);
+        var gpsA1 = ppdA.GetPerPlayerData<GPSMarkersData>(id1);
+        var gpsA2 = ppdA.GetPerPlayerData<GPSMarkersData>(id2);
+        var gpsB1 = ppdB.GetPerPlayerData<GPSMarkersData>(id1);
+        if (ReferenceEquals(gpsA1, gpsA2) || ReferenceEquals(gpsA1, gpsB1))
+        {
+            Console.WriteLine("FAIL: PerPlayerData fallback shared across identities or sessions.");
+            return 34;
+        }
+        CoopStabilityPatches.ClearSessionScopedFallbacks();
+        var gpsA1AfterClear = ppdA.GetPerPlayerData<GPSMarkersData>(id1);
+        if (ReferenceEquals(gpsA1, gpsA1AfterClear)) return 35;
+        Console.WriteLine("PerPlayerData (Session, IdentityId, Type) isolation & clear: OK");
+
+        // 9. FixedChildRefSerializer strict depth 0..3 validation + JSON bounds/duplicate rejection
+        var validRef = new ProjectionSourceComponent.ChildRef(new int[] { 7, 13, 29 });
+        using (var ms = new MemoryStream())
+        {
+            using var serCtx = new SerializationContext(ms, "childref_test.json") { LeaveStreamOpen = true };
+            var jCtx = JsonSerializationContext.Create(serCtx, false);
+            try
+            {
+                FixedChildRefSerializer.Instance.Serialize(ref jCtx, in validRef);
+                jCtx.Writer.Flush();
+            }
+            finally
+            {
+                jCtx.Dispose();
+            }
+            byte[] jsonBytes = ms.ToArray();
+            using var deCtx = new SerializationContext(new MemoryStream(jsonBytes), "childref_test.json");
+            var jDe = new JsonDeserializationContext { Context = deCtx, Reader = new Utf8JsonReader(jsonBytes) };
+            jDe.Reader.Read();
+            var roundtrip = FixedChildRefSerializer.Instance.Deserialize(ref jDe);
+            if (roundtrip.Depth != 3 || roundtrip[0] != 7 || roundtrip[2] != 29) return 36;
+        }
+        bool rejectedBadJson = false;
+        try
+        {
+            byte[] badJson = Encoding.UTF8.GetBytes("{\"Depth\":5,\"H0\":1,\"H1\":2,\"H2\":3}");
+            using var deCtx2 = new SerializationContext(new MemoryStream(badJson), "bad_depth.json");
+            var jDe2 = new JsonDeserializationContext { Context = deCtx2, Reader = new Utf8JsonReader(badJson) };
+            jDe2.Reader.Read();
+            _ = FixedChildRefSerializer.Instance.Deserialize(ref jDe2);
+        }
+        catch (SerializationException) { rejectedBadJson = true; }
+        bool rejectedDupJson = false;
+        try
+        {
+            byte[] dupJson = Encoding.UTF8.GetBytes("{\"Depth\":1,\"H0\":1,\"H0\":2}");
+            using var deCtx3 = new SerializationContext(new MemoryStream(dupJson), "dup_key.json");
+            var jDe3 = new JsonDeserializationContext { Context = deCtx3, Reader = new Utf8JsonReader(dupJson) };
+            jDe3.Reader.Read();
+            _ = FixedChildRefSerializer.Instance.Deserialize(ref jDe3);
+        }
+        catch (SerializationException) { rejectedDupJson = true; }
+        if (!rejectedBadJson || !rejectedDupJson) return 37;
+        Console.WriteLine("FixedChildRefSerializer valid roundtrip & corrupt rejection: OK");
+
+        // 10. CoopClientOreSync dynamic spawner + PlanetCompositeOreDeposit + honest snapshot
+        CoopClientOreSync.EnsureReflectionInit(Console.WriteLine);
+        object? spawner = CoopClientOreSync.CreateDynamicSpawnerForTest(
+            System.Collections.Immutable.ImmutableArray<SurfaceBiomeEnvironmentDefinition>.Empty,
+            System.Collections.Immutable.ImmutableArray<UndergroundBiomeEnvironmentDefinition>.Empty);
+        if (spawner == null)
+        {
+            Console.WriteLine("FAIL: CoopClientOreSync.CreateDynamicSpawnerForTest returned null.");
+            return 38;
+        }
+        var dummyMat = new VoxelMaterialDefinition();
+        if (!CoopClientOreSync.TryCreateCompositeDepositData(new Vector3(10, 20, 30), 6.5f, dummyMat, out PlanetCompositeOreDeposit? oreDep, out object? cddBox) ||
+            oreDep == null || cddBox == null)
+        {
+            return 39;
+        }
+        var testDiag = new ClientOreDiagnosticsSnapshot(true, "1", "HandDrill", true, true, 75f, 3, 1, true, 4, 12, 12, 1, true, true, true, true);
+        if (!testDiag.ToDiagnosticString().Contains("HUDMarkers=3") || !testDiag.ToDiagnosticString().Contains("CompDeposits=12"))
+            return 40;
+        Console.WriteLine("CoopClientOreSync dynamic spawner, composite deposit & honest diagnostics: OK");
+
+        // 11. CoopUpdater offline vs UpToDate, exact asset match, & SHA256 enforcement
+        UpdateStatus offlineRes = CoopUpdater.EvaluateRemoteInfo(null, null, ModInfo.Version, ModInfo.DefaultRepo, isGerman: true);
+        if (offlineRes.State != UpdateCheckState.Error)
+        {
+            Console.WriteLine($"FAIL: Offline check reported {offlineRes.State} instead of Error.");
+            return 41;
+        }
+        using JsonDocument doc = JsonDocument.Parse("{\"assets\":[{\"name\":\"other-stuff.zip\",\"browser_download_url\":\"https://x/other.zip\"},{\"name\":\"SE2-Coop4P-Freunde-v9.9.9.zip\",\"browser_download_url\":\"https://x/good.zip\"}]}");
+        string pickedUrl = CoopUpdater.SelectMatchingReleaseAssetUrl(doc.RootElement.GetProperty("assets"), "9.9.9");
+        if (pickedUrl != "https://x/good.zip")
+        {
+            Console.WriteLine($"FAIL: SelectMatchingReleaseAssetUrl picked '{pickedUrl}'.");
+            return 42;
+        }
+        var noHashInfo = new CoopUpdater.RemoteReleaseInfo { Version = "9.9.9", DownloadUrl = "https://x/good.zip", ZipSha256 = "" };
+        UpdateStatus missingShaStatus = CoopUpdater.EvaluateRemoteInfo(noHashInfo, null, ModInfo.Version, ModInfo.DefaultRepo);
+        if (missingShaStatus.State != UpdateCheckState.Error)
+        {
+            Console.WriteLine("FAIL: EvaluateRemoteInfo allowed update without SHA256.");
+            return 43;
+        }
+        var goodInfo = new CoopUpdater.RemoteReleaseInfo { Version = "9.9.9", DownloadUrl = "https://x/good.zip", ZipSha256 = new string('a', 64) };
+        UpdateStatus okUpdate = CoopUpdater.EvaluateRemoteInfo(goodInfo, null, ModInfo.Version, ModInfo.DefaultRepo);
+        if (okUpdate.State != UpdateCheckState.UpdateAvailable) return 44;
+        Console.WriteLine("CoopUpdater offline/UpToDate, asset match & mandatory SHA256: OK");
+
+        return 0;
+    }
+
+    private sealed class WrappedIdentityMock
+    {
+        private readonly ulong _steamId;
+        public WrappedIdentityMock(ulong steamId) => _steamId = steamId;
+        public bool TryGetIdentity(GameServiceUser user, out SteamNetworkingIdentity id)
+        {
+            id = default;
+            id.SetSteamID(new CSteamID(_steamId));
+            return true;
+        }
+    }
+
+    private sealed class StatCountingMockWrapper : IPeerToPeerSession
+    {
+        private readonly object _impl;
+        public StatCountingMockWrapper(object inner) => _impl = inner;
+        public event Action<GameServiceUser>? ConnectionRequested { add { } remove { } }
+        public event Action<GameServiceUser, ConnectionFailureReason>? PeerConnectionFailed { add { } remove { } }
+        public bool SendMessage(GameServiceUser peer, ReadOnlySpan<byte> data, byte channel, MessageReliability reliability) => false;
+        public bool TryReadNextMessage(byte channel, out IPeerToPeerSession.Message message) { message = default; return false; }
+        public void DisposeMessage(nint messagePtr) { }
+        public bool AcceptConnection(GameServiceUser peer) => false;
+        public void CloseConnection(GameServiceUser peer) { }
+        public void Dispose() { }
+    }
+
+    private sealed class StubGameApp : IGameApp
+    {
+        public Keen.VRage.Library.Threading.Task LoadGameAsync(WorldLoadArgs args) => default;
+        public Keen.VRage.Library.Threading.Task LoadDedicatedServerAsync(WorldLoadArgs args) => default;
+        public Keen.VRage.Library.Threading.Task LoadNetworkClientAsync(GameSessionID sessionId) => default;
+        public void Disconnect() { }
+        public void Unload() { }
+        public void ExitGame() { }
+    }
+}

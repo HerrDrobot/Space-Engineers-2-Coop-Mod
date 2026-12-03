@@ -1,12 +1,16 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text;
+using System.Threading;
 using Keen.Game2.Simulation;
 using Keen.Game2.Simulation.RuntimeSystems.CoreConfigurations;
 using Keen.VRage.Core.EngineComponents;
 using Keen.VRage.Core.Plugins;
+using Keen.VRage.Core.Project;
 using Keen.VRage.DCS.Components;
 using Keen.VRage.Library.Diagnostics;
 using Keen.VRage.UI.EngineComponents;
@@ -35,6 +39,18 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 
 	private UIEngineComponent? _uiEngine;
 
+	private Action<System.Collections.Generic.List<VRageProject>>? _beforeProjectsLoadedHandler;
+
+	private readonly ConcurrentQueue<string> _logQueue = new();
+
+	private readonly object _logFlushLock = new();
+
+	private Timer? _logFlushTimer;
+
+	private int _disposed;
+
+	private const int MaxPendingLogLines = 4096;
+
 	public CoopModPlugin(PluginHost host)
 	{
 		_host = host;
@@ -51,8 +67,10 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 		_updater = new CoopUpdater(_config, _pluginDirectory, WriteLog);
 		_uiOverlay = new CoopUiOverlay(_config, _bridge, _updater, WriteLog);
 		FixedChildRefSerializer.Register(WriteLog);
+		_beforeProjectsLoadedHandler = _ => CoopStabilityPatches.OnMetadataReady();
 		_host.OnBeforeEngineInstantiated += OnBeforeEngineInstantiated;
-		_host.OnBeforeProjectsLoaded += _ => CoopStabilityPatches.OnMetadataReady();
+		_host.OnBeforeProjectsLoaded += _beforeProjectsLoadedHandler;
+		_logFlushTimer = new Timer(_ => FlushLogQueue(), null, TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(500));
 		_updater.StartBackgroundCheck();
 	}
 
@@ -133,9 +151,18 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 
 	public void Dispose()
 	{
+		if (Interlocked.Exchange(ref _disposed, 1) != 0)
+		{
+			return;
+		}
 		try
 		{
 			_host.OnBeforeEngineInstantiated -= OnBeforeEngineInstantiated;
+			if (_beforeProjectsLoadedHandler != null)
+			{
+				_host.OnBeforeProjectsLoaded -= _beforeProjectsLoadedHandler;
+				_beforeProjectsLoadedHandler = null;
+			}
 			if (_uiEngine != null)
 			{
 				_uiEngine.ScreenManager.OnScreenOpened -= _uiOverlay.OnScreenOpened;
@@ -145,7 +172,7 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 			_bridge.Dispose();
 			_friendMarkers.Dispose();
 			_updater.Dispose();
-			CoopStabilityPatches.ScrubBenignDiagnosticReportOnExit();
+			CoopClientOreSync.ClearAll();
 			if (_config.AutoExportDesktopReportOnExit || CoopStabilityPatches.CrashShieldCaughtCount > 0)
 			{
 				try
@@ -158,6 +185,15 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 				}
 			}
 			WriteLog($"SE2 Co-op Mod v{ModInfo.Version} disposed cleanly (RuntimePatches={CoopStabilityPatches.RuntimePatchesApplied}, CrashShieldCaught={CoopStabilityPatches.CrashShieldCaughtCount}).");
+			try
+			{
+				_logFlushTimer?.Dispose();
+				_logFlushTimer = null;
+			}
+			catch
+			{
+			}
+			FlushLogQueue();
 		}
 		catch
 		{
@@ -174,12 +210,41 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 		catch
 		{
 		}
-		try
+		if (_logQueue.Count < MaxPendingLogLines)
 		{
-			File.AppendAllText(_logFilePath, text + Environment.NewLine);
+			_logQueue.Enqueue(text);
 		}
-		catch
+	}
+
+	private void FlushLogQueue()
+	{
+		if (_logQueue.IsEmpty)
 		{
+			return;
+		}
+		lock (_logFlushLock)
+		{
+			if (_logQueue.IsEmpty)
+			{
+				return;
+			}
+			var sb = new StringBuilder(4096);
+			int drained = 0;
+			while (drained < 512 && _logQueue.TryDequeue(out string? line))
+			{
+				sb.AppendLine(line);
+				drained++;
+			}
+			if (sb.Length > 0)
+			{
+				try
+				{
+					File.AppendAllText(_logFilePath, sb.ToString());
+				}
+				catch
+				{
+				}
+			}
 		}
 	}
 }

@@ -6,6 +6,16 @@ using System.Runtime.InteropServices;
 
 namespace SE2CoopMod;
 
+internal enum CoopPatchStatus
+{
+    Pending,
+    Applied,
+    Unsupported,
+    Failed
+}
+
+internal readonly record struct CoopPatchRecord(string Label, CoopPatchStatus Status, string Detail, IntPtr CodeAddress, bool IsGenericCanon);
+
 /// <summary>
 /// Zero-dependency .NET 9 x64 runtime method detouring compatible with ReadyToRun,
 /// FixupPrecodes, TieredCompilation, and shared __Canon generic methods.
@@ -16,7 +26,34 @@ internal static class CoopDetour
     private const uint PageExecuteReadWrite = 0x40;
 
     private static readonly HashSet<IntPtr> PatchedAddresses = new();
+    private static readonly HashSet<long> KnownPrecodePages = new();
     private static readonly object PatchLock = new();
+    private static readonly List<(MethodBase Target, MethodInfo Replacement, string Label, bool IsGenericCanon, IntPtr BodyAddr)> RegisteredPatches = new();
+    private static readonly Dictionary<string, CoopPatchRecord> PatchStatuses = new(StringComparer.Ordinal);
+
+    internal static IReadOnlyList<CoopPatchRecord> GetPatchStatuses()
+    {
+        lock (PatchLock)
+        {
+            return new List<CoopPatchRecord>(PatchStatuses.Values);
+        }
+    }
+
+    internal static bool IsAddressPatched(IntPtr address)
+    {
+        lock (PatchLock)
+        {
+            return PatchedAddresses.Contains(address);
+        }
+    }
+
+    private static void RecordStatus(string label, CoopPatchStatus status, string detail, IntPtr codeAddr, bool isGenericCanon)
+    {
+        lock (PatchLock)
+        {
+            PatchStatuses[label] = new CoopPatchRecord(label, status, detail, codeAddr, isGenericCanon);
+        }
+    }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool VirtualProtect(IntPtr lpAddress, UIntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
@@ -32,6 +69,7 @@ internal static class CoopDetour
 
     public static bool PatchMethod(MethodBase target, MethodInfo replacement, string label, Action<string> log)
     {
+        RecordStatus(label, CoopPatchStatus.Pending, "initializing", IntPtr.Zero, false);
         try
         {
             RuntimeHelpers.PrepareMethod(target.MethodHandle);
@@ -41,23 +79,36 @@ internal static class CoopDetour
             IntPtr dst = replacement.MethodHandle.GetFunctionPointer();
             if (fp == IntPtr.Zero || dst == IntPtr.Zero)
             {
+                RecordStatus(label, CoopPatchStatus.Unsupported, "null function pointer", IntPtr.Zero, false);
                 log($"[DETOUR-SKIP] {label}: null function pointer.");
                 return false;
             }
 
-            IntPtr codeTarget = ResolvePatchableCodeBody(fp);
+            IntPtr codeTarget = ResolvePatchableCodeBody(fp, dst, out string rejectReason);
             if (codeTarget == IntPtr.Zero)
             {
-                log($"[DETOUR-SKIP] {label}: no patchable code body found from 0x{fp.ToInt64():X}.");
+                RecordStatus(label, CoopPatchStatus.Unsupported, rejectReason, IntPtr.Zero, false);
+                log($"[DETOUR-SKIP] {label}: {rejectReason}.");
                 return false;
             }
 
+            if (fp != codeTarget)
+            {
+                lock (PatchLock) { KnownPrecodePages.Add(fp.ToInt64() >> 16); }
+            }
+
             WriteAbsoluteJump(codeTarget, dst);
+            lock (PatchLock)
+            {
+                RegisteredPatches.Add((target, replacement, label, false, codeTarget));
+                PatchStatuses[label] = new CoopPatchRecord(label, CoopPatchStatus.Applied, $"code=0x{codeTarget.ToInt64():X} -> 0x{dst.ToInt64():X}", codeTarget, false);
+            }
             log($"[DETOUR-OK] {label}: code=0x{codeTarget.ToInt64():X} (fp=0x{fp.ToInt64():X}) -> 0x{dst.ToInt64():X}");
             return true;
         }
         catch (Exception ex)
         {
+            RecordStatus(label, CoopPatchStatus.Failed, $"{ex.GetType().Name}: {ex.Message}", IntPtr.Zero, false);
             log($"[DETOUR-FAIL] {label}: {ex.GetType().Name}: {ex.Message}");
             return false;
         }
@@ -69,6 +120,7 @@ internal static class CoopDetour
     /// </summary>
     public static bool PatchGenericCanon(MethodInfo closedGenericSample, MethodInfo canonReplacement, string label, Action<string> log)
     {
+        RecordStatus(label, CoopPatchStatus.Pending, "initializing __Canon", IntPtr.Zero, true);
         try
         {
             RuntimeHelpers.PrepareMethod(closedGenericSample.MethodHandle);
@@ -78,6 +130,7 @@ internal static class CoopDetour
             IntPtr dst = canonReplacement.MethodHandle.GetFunctionPointer();
             if (fp == IntPtr.Zero || dst == IntPtr.Zero)
             {
+                RecordStatus(label, CoopPatchStatus.Unsupported, "null function pointer", IntPtr.Zero, true);
                 log($"[DETOUR-SKIP] {label}: null function pointer.");
                 return false;
             }
@@ -85,23 +138,38 @@ internal static class CoopDetour
             IntPtr canonFp = FindCanonStubTarget(fp);
             if (canonFp == IntPtr.Zero)
             {
+                RecordStatus(label, CoopPatchStatus.Unsupported, $"could not resolve __Canon target from 0x{fp.ToInt64():X}", IntPtr.Zero, true);
                 log($"[DETOUR-FAIL] {label}: could not resolve __Canon target from 0x{fp.ToInt64():X}.");
                 return false;
             }
 
-            IntPtr canonBody = ResolvePatchableCodeBody(canonFp);
+            IntPtr canonBody = ResolvePatchableCodeBody(canonFp, dst, out string rejectReason);
             if (canonBody == IntPtr.Zero)
             {
-                log($"[DETOUR-FAIL] {label}: __Canon code body not resolved from 0x{canonFp.ToInt64():X}.");
+                RecordStatus(label, CoopPatchStatus.Unsupported, rejectReason, IntPtr.Zero, true);
+                log($"[DETOUR-FAIL] {label}: __Canon {rejectReason}.");
                 return false;
             }
 
+            lock (PatchLock)
+            {
+                KnownPrecodePages.Add(fp.ToInt64() >> 16);
+                if (canonFp != canonBody)
+                    KnownPrecodePages.Add(canonFp.ToInt64() >> 16);
+            }
+
             WriteAbsoluteJump(canonBody, dst);
+            lock (PatchLock)
+            {
+                RegisteredPatches.Add((closedGenericSample, canonReplacement, label, true, canonBody));
+                PatchStatuses[label] = new CoopPatchRecord(label, CoopPatchStatus.Applied, $"code=0x{canonBody.ToInt64():X} -> 0x{dst.ToInt64():X}", canonBody, true);
+            }
             log($"[DETOUR-OK] {label} (__Canon): code=0x{canonBody.ToInt64():X} (canonFp=0x{canonFp.ToInt64():X}) -> 0x{dst.ToInt64():X}");
             return true;
         }
         catch (Exception ex)
         {
+            RecordStatus(label, CoopPatchStatus.Failed, $"{ex.GetType().Name}: {ex.Message}", IntPtr.Zero, true);
             log($"[DETOUR-FAIL] {label}: {ex.GetType().Name}: {ex.Message}");
             return false;
         }
@@ -123,20 +191,44 @@ internal static class CoopDetour
         return IntPtr.Zero;
     }
 
-    private static unsafe IntPtr ResolvePatchableCodeBody(IntPtr fp)
+    private static unsafe IntPtr ResolvePatchableCodeBody(IntPtr fp) => ResolvePatchableCodeBody(fp, IntPtr.Zero, out _);
+
+    private static unsafe IntPtr ResolvePatchableCodeBody(IntPtr fp, IntPtr expectedDst, out string rejectReason)
     {
+        rejectReason = string.Empty;
         IntPtr cur = fp;
         for (int depth = 0; depth < 4; depth++)
         {
+            if (expectedDst != IntPtr.Zero && IsAbsoluteJumpTo(cur, expectedDst))
+                break;
+
             IntPtr next = FollowRedirect(cur);
             if (next == IntPtr.Zero || next == cur)
                 break;
 
             // Never follow into a cold FixupPrecode self-tail (+6 bytes)
             if (Math.Abs(next.ToInt64() - cur.ToInt64()) < 64)
+            {
+                rejectReason = $"cold stub self-tail 0x{cur.ToInt64():X} -> 0x{next.ToInt64():X}";
                 return IntPtr.Zero;
+            }
 
+            lock (PatchLock)
+            {
+                KnownPrecodePages.Add(cur.ToInt64() >> 16);
+            }
             cur = next;
+        }
+
+        bool isPrecodePage;
+        lock (PatchLock)
+        {
+            isPrecodePage = KnownPrecodePages.Contains(cur.ToInt64() >> 16);
+        }
+        if (isPrecodePage)
+        {
+            rejectReason = $"address 0x{cur.ToInt64():X} resides on a CoreCLR Precode stub page";
+            return IntPtr.Zero;
         }
 
         // Safety: never overwrite memory inside coreclr.dll itself
@@ -145,10 +237,20 @@ internal static class CoopDetour
         {
             long diff = cur.ToInt64() - clrBase.ToInt64();
             if (diff >= 0 && diff < 16L * 1024L * 1024L)
+            {
+                rejectReason = $"target 0x{cur.ToInt64():X} falls inside coreclr.dll (base=0x{clrBase.ToInt64():X})";
                 return IntPtr.Zero;
+            }
         }
 
         return cur;
+    }
+
+    private static unsafe bool IsAbsoluteJumpTo(IntPtr addr, IntPtr target)
+    {
+        byte* p = (byte*)addr;
+        return p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0 &&
+               (IntPtr)(*(long*)(p + 2)) == target;
     }
 
     private static unsafe IntPtr FollowRedirect(IntPtr addr)
@@ -166,14 +268,22 @@ internal static class CoopDetour
             int disp = *(int*)(p + 1);
             return (IntPtr)(p + 5 + disp);
         }
+        // 48 B8 <imm64> FF E0 (mov rax, imm64; jmp rax stub)
+        if (p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0)
+        {
+            return (IntPtr)(*(long*)(p + 2));
+        }
         return IntPtr.Zero;
     }
 
-    private static unsafe void WriteAbsoluteJump(IntPtr src, IntPtr dst)
+    internal static unsafe void WriteAbsoluteJump(IntPtr src, IntPtr dst)
     {
+        if (src == IntPtr.Zero || dst == IntPtr.Zero)
+            throw new ArgumentException("Detour addresses must be non-zero.");
+
         lock (PatchLock)
         {
-            if (!PatchedAddresses.Add(src))
+            if (PatchedAddresses.Contains(src))
                 return;
 
             if (!VirtualProtect(src, (UIntPtr)16, PageExecuteReadWrite, out uint oldProtect))
@@ -195,6 +305,67 @@ internal static class CoopDetour
                 VirtualProtect(src, (UIntPtr)16, oldProtect, out _);
                 FlushInstructionCache(GetCurrentProcess(), src, (UIntPtr)16);
             }
+
+            // Record ONLY after protection change and write succeed so failed detours do not poison future attempts.
+            PatchedAddresses.Add(src);
         }
+    }
+
+    /// <summary>
+    /// Re-checks patched methods in case .NET 9 TieredCompilation promoted a ReadyToRun/Tier0 method
+    /// to a new Tier-1 JIT body and updated the method's Precode slot.
+    /// </summary>
+    public static int ReapplyIfTierPromoted(Action<string> log)
+    {
+        (MethodBase Target, MethodInfo Replacement, string Label, bool IsGenericCanon, IntPtr BodyAddr)[] snapshot;
+        lock (PatchLock)
+        {
+            if (RegisteredPatches.Count == 0)
+                return 0;
+            snapshot = RegisteredPatches.ToArray();
+        }
+
+        int repatched = 0;
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            var entry = snapshot[i];
+            try
+            {
+                IntPtr dst = entry.Replacement.MethodHandle.GetFunctionPointer();
+                if (dst == IntPtr.Zero)
+                    continue;
+
+                // If the patched native body is still intact, Tier1 promotion did not swap it out.
+                if (entry.BodyAddr != IntPtr.Zero && IsAbsoluteJumpTo(entry.BodyAddr, dst))
+                    continue;
+
+                IntPtr fp = entry.Target.MethodHandle.GetFunctionPointer();
+                if (fp == IntPtr.Zero)
+                    continue;
+
+                IntPtr body = entry.IsGenericCanon ? FindCanonStubTarget(fp) : fp;
+                if (body == IntPtr.Zero)
+                    continue;
+
+                IntPtr resolved = ResolvePatchableCodeBody(body, dst, out _);
+                if (resolved == IntPtr.Zero || IsAbsoluteJumpTo(resolved, dst))
+                    continue;
+
+                if (!IsAddressPatched(resolved))
+                {
+                    WriteAbsoluteJump(resolved, dst);
+                    RecordStatus(entry.Label, CoopPatchStatus.Applied, $"tier1-repatched code=0x{resolved.ToInt64():X} -> 0x{dst.ToInt64():X}", resolved, entry.IsGenericCanon);
+                    repatched++;
+                    log($"[DETOUR-TIER1-REPATCH] {entry.Label}: newBody=0x{resolved.ToInt64():X} -> 0x{dst.ToInt64():X}");
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordStatus(entry.Label, CoopPatchStatus.Failed, $"tier1-repatch {ex.GetType().Name}: {ex.Message}", IntPtr.Zero, entry.IsGenericCanon);
+                log($"[DETOUR-TIER1-FAIL] {entry.Label}: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        return repatched;
     }
 }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
@@ -10,6 +11,7 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Keen.Game2.Client.GameSystems.Colonization;
+using Keen.Game2.Client.GameSystems.GPS;
 using Keen.Game2.Client.GameSystems.OreDetection;
 using Keen.Game2.Client.GameSystems.PlayerControl;
 using Keen.Game2.Client.RuntimeSystems;
@@ -19,6 +21,7 @@ using Keen.Game2.Client.UI.HUD.Toolbar.ToolbarState;
 using Keen.Game2.Client.WorldObjects.Character;
 using Keen.Game2.Client.WorldObjects.ColonizationMap;
 using Keen.Game2.Client.WorldObjects.Tools.Voxels;
+using Keen.Game2.Client.WorldObjects.Voxels;
 using Keen.Game2.Game.Networking;
 using Keen.Game2.Simulation.GameSystems.Colonization;
 using Keen.Game2.Simulation.GameSystems.Discoveries;
@@ -39,10 +42,13 @@ using Keen.VRage.Core.Services.Data;
 using Keen.VRage.Core.Services.GameSessions;
 using Keen.VRage.Core.Services.Networking;
 using Keen.VRage.DCS.Accessors;
+using Keen.VRage.DCS.Builders;
 using Keen.VRage.DCS.Components;
 using Keen.VRage.DCS.CoreData;
+using Keen.VRage.DCS.Internal;
 using Keen.VRage.DCS.ObjectBuilders;
 using Keen.VRage.DCS.Scenes;
+using Keen.VRage.DCS.Signals;
 using Keen.VRage.Library.Collections;
 using Keen.VRage.Library.Diagnostics;
 using Keen.VRage.Library.Mathematics;
@@ -58,8 +64,13 @@ using Keen.VRage.Multiplayer;
 using Keen.VRage.Multiplayer.Replications;
 using Keen.VRage.Multiplayer.Sessions;
 using Keen.VRage.Physics;
+using Keen.VRage.Physics.BreakHandler;
+using Keen.VRage.Physics.Colliders;
 using Keen.VRage.Physics.Components;
+using Keen.VRage.Physics.Data;
 using Keen.VRage.Voxels.Components;
+using Keen.VRage.Voxels.Components.Flora;
+using Keen.VRage.Voxels.Definitions.Flora;
 using Steamworks;
 
 namespace SE2CoopMod;
@@ -84,11 +95,15 @@ public static class CoopStabilityPatches
     private static bool _physicsPatchesInstalled;
     private static bool _havokPatchesInstalled;
     private static bool _floraSyncPatchInstalled;
+    private static bool _floraPhysicsPatchInstalled;
     private static bool _mainMenuJoinCodePatchesInstalled;
     private static bool _toolbarAndTransportPatchesInstalled;
+    private static bool _floraDataTypesReserved;
+    private static bool _reconnectPatchesInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static bool _logFilterInstalled;
+    private static long _sessionGeneration = 1;
 
     private static long _crashShieldCaughtCount;
     private static long _lastShieldLogTicks;
@@ -125,7 +140,8 @@ public static class CoopStabilityPatches
     private static FieldInfo? _colProgModelLoadedField;
     private static FieldInfo? _colProgSectorsField;
     private static long _lastProgressRetryTicks;
-    private static readonly Dictionary<Type, object> _fallbackPerPlayerData = new();
+    private static readonly ConditionalWeakTable<object, Dictionary<(long IdentityId, Type DataType), object>> _fallbackPerPlayerData = new();
+    private static readonly object _fallbackPerPlayerLock = new();
     private static ColonizationProgressModel? _fallbackProgressModel;
     private static readonly SectorStageDefinition _fallbackStageDef = new();
     private static PropertyInfo? _sectorModelIdProp;
@@ -177,21 +193,49 @@ public static class CoopStabilityPatches
     private static MethodInfo? _tbCliSyncTilesMethod;
     private static readonly ConditionalWeakTable<object, object> _hookedToolbarDataObjs = new();
 
+    // ReconnectComponent fast-relog crash shield caches
+    private static FieldInfo? _reconnectSubNetCompField;
+    private static FieldInfo? _reconnectLastSessionField;
+    private static FieldInfo? _reconnectHandlingFlagField;
+    private static MethodInfo? _reconnectOnDisconnectMethod;
+    private static MethodInfo? _reconnectOnShutdownMethod;
+    private static Type? _reconnectDisconnectSigType;
+    private static Type? _reconnectShutdownSigType;
+    private static Type? _reconnectDisconnectDelType;
+    private static Type? _reconnectShutdownDelType;
+
+    // PlanetFloraSectorPhysicsComponent init crash-prevention caches
+    private static Action<object, object>? _floraBaseRigidBodyInitAction;
+    private static FieldInfo? _floraConfigField;
+    private static FieldInfo? _floraColliderField;
+    private static FieldInfo? _floraMaxSubCollidersField;
+    private static FieldInfo? _floraPhysicsField;
+
     // OutOfProcessPeerTransport pairing-spam suppression & unreplicated-signal pre-filter caches
+    private delegate object? GetBindInstanceDelegate(IntPtr bindPtr);
+    private static GetBindInstanceDelegate? _getOopCompBindInstance;
     private static Type? _oopServerTransportType;
     private static Func<object, object, bool>? _oopServerIsReplicatedFunc;
     private static PropertyInfo? _oopSessionCompProp;
     private static FieldInfo? _oopSessionCompField;
+    private static PropertyInfo? _oopNetIdMapperProp;
     private static FieldInfo? _oopNetIdMapperField;
     private static Func<object, object, bool>? _mapperHasIdOrRetiredFunc;
     private static FieldInfo? _oopPipelineField;
     private static MethodInfo? _oopGetOutboundFrameMethod;
     private static FieldInfo? _oopFrameSignalsField;
+    private static FieldInfo? _recSignalNameField;
     private static FieldInfo? _recSignalArgsField;
     private static FieldInfo? _recArgObjField;
     private static FieldInfo? _recArgEntityWrapField;
     private static FieldInfo? _entityWrapEntityField;
     private static Action<object, object>? _oopEnqueueSignalAction;
+    private static Action<object, bool>? _oopDispatchBatchAction;
+    private static FieldInfo? _oopSeqCommField;
+    private static FieldInfo? _seqSignalsField;
+    private static FieldInfo? _seqCompletedField;
+    private static FieldInfo? _seqMovedField;
+    private static FieldInfo? _seqOrderField;
     private static Func<object, IPeerToPeerSession?>? _oopCompGetCommFunc;
     private static Action<object>? _oopCompOverrideReplayAction;
     private static Func<object, GameServiceUser, object?>? _oopCompTryGetTransportFunc;
@@ -204,11 +248,23 @@ public static class CoopStabilityPatches
     [ThreadStatic]
     private static List<object>? _oopDecodedChunksScratch;
 
-    // OreDetection & MapClient caches
+    // OreDetection & MapClient caches & bounded diagnostic trackers
     private static FieldInfo? _oreDetLocalCharField;
     private static FieldInfo? _colMapDiscDataField;
     private static FieldInfo? _colMapGpsDataField;
+    private static readonly Queue<string> _loggedOnceOrder = new();
     private static readonly HashSet<string> _loggedOnceKeys = new();
+    private const int MaxLoggedOnceKeys = 512;
+    private static readonly ConcurrentDictionary<string, ShieldSignatureStats> _shieldSignatures = new(StringComparer.Ordinal);
+
+    private sealed class ShieldSignatureStats
+    {
+        public long Count;
+        public long LastSummaryTicks;
+    }
+
+    internal static long CurrentSessionGeneration => Volatile.Read(ref _sessionGeneration);
+    internal static long AdvanceSessionGeneration() => Interlocked.Increment(ref _sessionGeneration);
 
     public static int CrashShieldCaughtCount => (int)Interlocked.Read(ref _crashShieldCaughtCount);
     public static int RuntimePatchesApplied { get; private set; }
@@ -273,6 +329,10 @@ public static class CoopStabilityPatches
         _config = config;
         _log = log;
 
+        if (!_floraDataTypesReserved)
+        {
+            TryPreReserveFloraPhysicsDataTypes();
+        }
         TryInstallLogWatcherFilter();
         TryRegisterNonSerializedReplicationTypes();
         InstallMultiplayerDetours();
@@ -281,6 +341,10 @@ public static class CoopStabilityPatches
 
     public static void OnMetadataReady()
     {
+        if (!_floraDataTypesReserved)
+        {
+            TryPreReserveFloraPhysicsDataTypes();
+        }
         TryInstallLogWatcherFilter();
         TryRegisterNonSerializedReplicationTypes();
         InstallMultiplayerDetours();
@@ -447,6 +511,28 @@ public static class CoopStabilityPatches
 
         try
         {
+            if (type.IsEnum || type.IsGenericTypeParameter)
+                return true;
+
+            if (type.IsConstructedGenericType)
+            {
+                Type[] genArgs = type.GetGenericArguments();
+                for (int i = 0; i < genArgs.Length; i++)
+                {
+                    if (!DetourCanTypeNameBeSerialized(genArgs[i]))
+                        return false;
+                }
+            }
+
+            if (type.IsArray || type.IsPointer || type.IsByRef)
+            {
+                Type? elem = type.GetElementType();
+                return elem != null && DetourCanTypeNameBeSerialized(elem);
+            }
+
+            if (ReflectionUtils.IsRuntimeAssembly(type.Assembly))
+                return true;
+
             if (_hasSerializableMetadataFunc != null && _hasSerializableMetadataFunc(type))
                 return true;
 
@@ -456,28 +542,6 @@ public static class CoopStabilityPatches
             object? csi = GetCustomSerializerIndexer();
             if (csi != null && _csiIsSerializableFunc != null && _csiIsSerializableFunc(csi, type))
                 return true;
-
-            if (type.IsConstructedGenericType)
-            {
-                Type genericDef = type.GetGenericTypeDefinition();
-                bool defOk = (_hasSerializableMetadataFunc != null && _hasSerializableMetadataFunc(genericDef))
-                             || typeof(ISerializable).IsAssignableFrom(genericDef)
-                             || (csi != null && _csiIsSerializableFunc != null && _csiIsSerializableFunc(csi, genericDef));
-                if (defOk)
-                {
-                    foreach (Type arg in type.GetGenericArguments())
-                    {
-                        if (!DetourCanTypeNameBeSerialized(arg))
-                            return false;
-                    }
-                    return true;
-                }
-            }
-
-            if (type.IsArray)
-            {
-                return DetourCanTypeNameBeSerialized(type.GetElementType());
-            }
         }
         catch
         {
@@ -488,96 +552,13 @@ public static class CoopStabilityPatches
 
     public static void TryInstallLogWatcherFilter()
     {
-        if (!_config.FixExitCrashes || _logFilterInstalled)
-            return;
-
-        try
-        {
-            DiagnosticReporter? reporter = Singleton<DiagnosticReporter>.Instance;
-            if (reporter == null)
-                return;
-
-            _diagLogWatcherField ??= typeof(DiagnosticReporter).GetField("_logWatcher", BindingFlags.NonPublic | BindingFlags.Instance);
-            object? watcher = _diagLogWatcherField?.GetValue(reporter);
-            if (watcher == null)
-                return; // DiagnosticReporter.Activate() hasn't run yet; avoid Assert.NotNull(_logWatcher)
-
-            _watcherFirstReportedField ??= watcher.GetType().GetField("_firstReportedLogMessage", BindingFlags.NonPublic | BindingFlags.Instance);
-
-            LogWatcherFilter? prevFilter = reporter.Filter;
-            reporter.Filter = (severity, message) =>
-            {
-                if (IsBenignKnownWarning(severity, message))
-                    return false;
-
-                return prevFilter == null || prevFilter(severity, message);
-            };
-
-            _logFilterInstalled = true;
-            RuntimePatchesApplied++;
-            _log("[PATCH-OK] Installed DiagnosticReporter LogWatcherFilter for benign transport warnings.");
-        }
-        catch (Exception ex)
-        {
-            _log("[PATCH-DEFER] DiagnosticReporter filter not ready yet: " + ex.Message);
-        }
-    }
-
-    private static bool IsBenignKnownWarning(LogSeverity severity, string? message)
-    {
-        if (string.IsNullOrEmpty(message))
-            return false;
-
-        if (message.Contains("Transport unit failed network pairing", StringComparison.Ordinal))
-            return true;
-
-        if (message.Contains("is not serializable", StringComparison.Ordinal) &&
-            (message.Contains("ObservableObject", StringComparison.Ordinal) ||
-             message.Contains("IObservedCollection", StringComparison.Ordinal)))
-            return true;
-
-        if (severity == LogSeverity.Warning &&
-            (message.Contains("SteamNetworking", StringComparison.OrdinalIgnoreCase) ||
-             message.Contains("SendMessageToConnection", StringComparison.OrdinalIgnoreCase) ||
-             message.Contains("k_EResult", StringComparison.OrdinalIgnoreCase)))
-            return true;
-
-        return false;
+        // Diagnostic suppression is disabled by default so real serialization, pairing, and transport errors remain visible.
+        _logFilterInstalled = true;
     }
 
     public static void ScrubBenignDiagnosticReportOnExit()
     {
-        if (!_config.FixExitCrashes)
-            return;
-
-        try
-        {
-            DiagnosticReporter? reporter = Singleton<DiagnosticReporter>.Instance;
-            if (reporter == null)
-                return;
-
-            _diagLogWatcherField ??= typeof(DiagnosticReporter).GetField("_logWatcher", BindingFlags.NonPublic | BindingFlags.Instance);
-            object? watcher = _diagLogWatcherField?.GetValue(reporter);
-            if (watcher == null)
-                return;
-
-            _watcherFirstReportedField ??= watcher.GetType().GetField("_firstReportedLogMessage", BindingFlags.NonPublic | BindingFlags.Instance);
-            object? firstMsg = _watcherFirstReportedField?.GetValue(watcher);
-            if (firstMsg == null)
-                return;
-
-            _reportedMsgTextField ??= firstMsg.GetType().GetField("<Message>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance);
-            string? text = _reportedMsgTextField?.GetValue(firstMsg) as string;
-
-            if (text != null && IsBenignKnownWarning(LogSeverity.Error, text))
-            {
-                _watcherFirstReportedField?.SetValue(watcher, null);
-                _log("[PATCH-OK] Scrubbed benign diagnostic report message before shutdown: " + text);
-            }
-        }
-        catch
-        {
-        }
+        // Do not scrub or hide DiagnosticReporter messages on shutdown.
     }
 
     public static void InstallMultiplayerDetours()
@@ -1009,26 +990,41 @@ public static class CoopStabilityPatches
             }
 
             Keen.VRage.Library.Threading.Task destroyTask = default;
-            if (validObjects.Count > 0 && _cliGetHandlerOpenMethod != null)
+            bool destroyFailed = false;
+            if (validObjects.Count > 0)
             {
-                try
+                if (_cliGetHandlerOpenMethod == null)
                 {
-                    MethodInfo closedGetHandler = _cliGetHandlerOpenMethod.MakeGenericMethod(typeof(TObject));
-                    object? handlerObj = closedGetHandler.Invoke(client, null);
-                    if (handlerObj != null)
-                    {
-                        TObject[] arr = validObjects.ToArray();
-                        destroyTask = InvokeDestroyObjectsAsync(handlerObj, typeof(TObject), arr);
-                    }
+                    RecordShieldCatch($"ProcessReplicationDestruction<{typeof(TObject).Name}> (missing GetHandler)", null);
+                    destroyFailed = true;
                 }
-                catch (Exception ex)
+                else
                 {
-                    RecordShieldCatch($"DestroyObjectsAsync<{typeof(TObject).Name}>", ex);
-                    destroyTask = default;
+                    try
+                    {
+                        MethodInfo closedGetHandler = _cliGetHandlerOpenMethod.MakeGenericMethod(typeof(TObject));
+                        object? handlerObj = closedGetHandler.Invoke(client, null);
+                        if (handlerObj == null)
+                        {
+                            RecordShieldCatch($"ProcessReplicationDestruction<{typeof(TObject).Name}> (null handler)", null);
+                            destroyFailed = true;
+                        }
+                        else
+                        {
+                            TObject[] arr = validObjects.ToArray();
+                            destroyTask = InvokeDestroyObjectsAsync(handlerObj, typeof(TObject), arr);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordShieldCatch($"DestroyObjectsAsync<{typeof(TObject).Name}>", ex);
+                        destroyFailed = true;
+                    }
                 }
             }
 
-            if (_deferConfirmMethod != null)
+            // Never emit a success BatchAck when local destruction failed; otherwise server and client diverge silently.
+            if (!destroyFailed && _deferConfirmMethod != null)
             {
                 object? pendingTask = _deferConfirmMethod.Invoke(self, new object[] { destroyTask, typeof(TObject), batchNumber });
                 if (pendingTask is Keen.VRage.Library.Threading.Task t)
@@ -1043,16 +1039,6 @@ public static class CoopStabilityPatches
         catch (Exception ex)
         {
             RecordShieldCatch($"ProcessReplicationDestructionTyped<{typeof(TObject).Name}>", ex);
-            if (client != null && batchNumber != 0 && _deferConfirmMethod != null)
-            {
-                try
-                {
-                    _deferConfirmMethod.Invoke(self, new object[] { default(Keen.VRage.Library.Threading.Task), typeof(TObject), batchNumber });
-                }
-                catch
-                {
-                }
-            }
         }
     }
 
@@ -1296,14 +1282,31 @@ public static class CoopStabilityPatches
 
     private static void RecordShieldCatch(string area, Exception? ex)
     {
-        long count = Interlocked.Increment(ref _crashShieldCaughtCount);
-        long nowTicks = DateTime.UtcNow.Ticks;
-        long prev = Interlocked.Read(ref _lastShieldLogTicks);
-        if (nowTicks - prev > TimeSpan.FromSeconds(10).Ticks &&
-            Interlocked.CompareExchange(ref _lastShieldLogTicks, nowTicks, prev) == prev)
+        long totalCount = Interlocked.Increment(ref _crashShieldCaughtCount);
+        string exName = ex?.GetType().Name ?? "StateGuard";
+        string signature = $"{area}|{exName}";
+
+        if (_shieldSignatures.Count > 256)
         {
-            string msg = ex != null ? $"{ex.GetType().Name}: {ex.Message}" : "guarded invalid state";
-            _log($"[CrashShield #{count}] Caught in {area}: {msg}");
+            _shieldSignatures.Clear();
+        }
+
+        ShieldSignatureStats stats = _shieldSignatures.GetOrAdd(signature, _ => new ShieldSignatureStats());
+        long sigCount = Interlocked.Increment(ref stats.Count);
+        long nowTicks = DateTime.UtcNow.Ticks;
+        long prevTicks = Interlocked.Read(ref stats.LastSummaryTicks);
+
+        if (sigCount == 1)
+        {
+            Interlocked.Exchange(ref stats.LastSummaryTicks, nowTicks);
+            string detail = ex != null ? ex.ToString() : "guarded invalid state";
+            _log($"[CrashShield #{totalCount} sig={signature} hit=1] Caught in {area}: {detail}");
+        }
+        else if (nowTicks - prevTicks > TimeSpan.FromSeconds(30).Ticks &&
+                 Interlocked.CompareExchange(ref stats.LastSummaryTicks, nowTicks, prevTicks) == prevTicks)
+        {
+            string shortMsg = ex != null ? $"{ex.GetType().Name}: {ex.Message}" : "guarded invalid state";
+            _log($"[CrashShield #{totalCount} sig={signature} hits={sigCount}] Repeated in {area}: {shortMsg}");
         }
     }
 
@@ -1313,6 +1316,12 @@ public static class CoopStabilityPatches
         {
             if (!_loggedOnceKeys.Add(key))
                 return;
+            _loggedOnceOrder.Enqueue(key);
+            while (_loggedOnceOrder.Count > MaxLoggedOnceKeys)
+            {
+                string evicted = _loggedOnceOrder.Dequeue();
+                _loggedOnceKeys.Remove(evicted);
+            }
         }
         _log(message);
     }
@@ -1548,7 +1557,51 @@ public static class CoopStabilityPatches
                 _physicsPatchesInstalled = true;
             }
 
-            // 7. GameEntitySerializer.SplitToSyncAndParallelParts: keep Flora entities synchronous like Voxel entities to avoid parallel bundle init crashes
+            // 7. PlanetFloraSectorPhysicsComponent.Init + GameEntitySerializer.SplitToSyncAndParallelParts:
+            // Reserve optional flora DEntity data slots ahead of EntityAllocator.BuildOne & guard PlanetFloraSectorPhysicsComponent.Init
+            // so replicated PlanetFloraSector_ServerComposition entities never crash with DEntityContext.Set<T> NRE on clients.
+            if (!_floraPhysicsPatchInstalled && _config.EnableCrashShield)
+            {
+                TryPreReserveFloraPhysicsDataTypes();
+
+                const BindingFlags pInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                Type floraPhysType = typeof(PlanetFloraSectorPhysicsComponent);
+                Type rbType = typeof(RigidBodyComponent);
+                _floraConfigField = floraPhysType.GetField("_floraConfiguration", pInst);
+                _floraColliderField = floraPhysType.GetField("_floraCollider", pInst);
+                _floraMaxSubCollidersField = floraPhysType.GetField("_maxSubColliders", pInst);
+                _floraPhysicsField = rbType.GetField("_physics", pInst);
+
+                MethodInfo? rbInitMethod = rbType.GetMethod("Init", pInst, null, new[] { typeof(RigidBodyComponentObjectBuilder) }, null);
+                MethodInfo? floraInitMethod = floraPhysType.GetMethod("Init", pInst, null, new[] { typeof(PlanetFloraSectorPhysicsComponentObjectBuilder) }, null);
+                MethodInfo? floraInitRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourPlanetFloraSectorPhysicsInit), BindingFlags.NonPublic | BindingFlags.Static);
+
+                if (rbInitMethod != null && floraInitMethod != null && floraInitRepl != null)
+                {
+                    var dmRb = new DynamicMethod(
+                        "SE2Coop_CallBaseRigidBodyInit",
+                        typeof(void),
+                        new[] { typeof(object), typeof(object) },
+                        floraPhysType.Module,
+                        skipVisibility: true);
+                    ILGenerator ilRb = dmRb.GetILGenerator();
+                    ilRb.Emit(OpCodes.Ldarg_0);
+                    ilRb.Emit(OpCodes.Castclass, rbType);
+                    ilRb.Emit(OpCodes.Ldarg_1);
+                    ilRb.Emit(OpCodes.Castclass, typeof(RigidBodyComponentObjectBuilder));
+                    ilRb.Emit(OpCodes.Call, rbInitMethod);
+                    ilRb.Emit(OpCodes.Ret);
+                    _floraBaseRigidBodyInitAction = (Action<object, object>)dmRb.CreateDelegate(typeof(Action<object, object>));
+
+                    if (CoopDetour.PatchMethod(floraInitMethod, floraInitRepl, "PlanetFloraSectorPhysicsComponent.Init", _log))
+                    {
+                        RuntimePatchesApplied++;
+                    }
+                }
+
+                _floraPhysicsPatchInstalled = true;
+            }
+
             if (!_floraSyncPatchInstalled && _config.EnableCrashShield)
             {
                 MethodInfo? splitMethod = typeof(GameEntitySerializer).GetMethod("SplitToSyncAndParallelParts", BindingFlags.NonPublic | BindingFlags.Static);
@@ -1602,11 +1655,37 @@ public static class CoopStabilityPatches
                 _mainMenuJoinCodePatchesInstalled = true;
             }
 
-            // 10-12. First-join DefaultToolbar initialization, smooth motion interpolation & OOP transport pairing-spam / pre-filter
+            // 10-12. First-join DefaultToolbar initialization, motion interpolation & OOP transport pairing-spam / pre-filter
             if (!_toolbarAndTransportPatchesInstalled)
             {
                 InstallToolbarMotionAndTransportDetours();
                 _toolbarAndTransportPatchesInstalled = true;
+            }
+
+            // 13. ReconnectComponent fast-relog lifecycle & CrashShield
+            // Prevents NRE on stale GameClient entity during UnsubscribeFromNetworking and resets session state deterministically on ClientConnected.
+            if (!_reconnectPatchesInstalled && _config.EnableCrashShield)
+            {
+                Type? rcType = typeof(Keen.Game2.ReconnectComponent);
+                _reconnectSubNetCompField = rcType.GetField("_subscribedNetworkingComponent", BindingFlags.NonPublic | BindingFlags.Instance);
+                _reconnectLastSessionField = rcType.GetField("_lastNetworkSessionId", BindingFlags.NonPublic | BindingFlags.Instance);
+                _reconnectHandlingFlagField = rcType.GetField("_handlingUnexpectedDisconnect", BindingFlags.NonPublic | BindingFlags.Instance);
+                _reconnectOnDisconnectMethod = rcType.GetMethod("OnClientUnexpectedDisconnect", BindingFlags.NonPublic | BindingFlags.Instance);
+                _reconnectOnShutdownMethod = rcType.GetMethod("OnServerShutdown", BindingFlags.NonPublic | BindingFlags.Instance);
+                _reconnectDisconnectSigType = typeof(Keen.Game2.OutOfProcess.GameClientNetworkingComponent).GetNestedType("DisconnectedSignal", BindingFlags.Public | BindingFlags.NonPublic);
+                _reconnectShutdownSigType = typeof(Keen.Game2.OutOfProcess.GameClientNetworkingComponent).GetNestedType("ServerShutdownSignal", BindingFlags.Public | BindingFlags.NonPublic);
+                _reconnectDisconnectDelType = _reconnectDisconnectSigType?.GetNestedType("ExternalApi", BindingFlags.Public | BindingFlags.NonPublic);
+                _reconnectShutdownDelType = _reconnectShutdownSigType?.GetNestedType("ExternalApi", BindingFlags.Public | BindingFlags.NonPublic);
+
+                MethodInfo? unsubMethod = rcType.GetMethod("UnsubscribeFromNetworking", BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo? unsubRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourReconnectUnsubscribeFromNetworking), BindingFlags.NonPublic | BindingFlags.Static);
+                if (unsubMethod != null && unsubRepl != null &&
+                    CoopDetour.PatchMethod(unsubMethod, unsubRepl, "ReconnectComponent.UnsubscribeFromNetworking", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+
+                _reconnectPatchesInstalled = true;
             }
         }
         catch (Exception ex)
@@ -2054,15 +2133,41 @@ public static class CoopStabilityPatches
         return null;
     }
 
+    internal static void ClearSessionScopedFallbacks()
+    {
+        lock (_fallbackPerPlayerLock)
+        {
+            _fallbackPerPlayerData.Clear();
+            _fallbackProgressModel = null;
+        }
+        CoopClientOreSync.ClearAll();
+    }
+
     private static object? LookupOrFallbackPerPlayerData(object self, Type dataType, IdentityId identity)
     {
+        if (self == null || dataType == null)
+            return null;
+
+        long idValue = (long)identity;
+        (long IdentityId, Type DataType) key = (idValue, dataType);
+
         object? real = LookupRealPerPlayerData(self, dataType, identity);
         if (real != null)
-            return real;
-
-        lock (_fallbackPerPlayerData)
         {
-            if (!_fallbackPerPlayerData.TryGetValue(dataType, out object? fallback))
+            lock (_fallbackPerPlayerLock)
+            {
+                if (_fallbackPerPlayerData.TryGetValue(self, out Dictionary<(long IdentityId, Type DataType), object>? perComp))
+                {
+                    perComp.Remove(key);
+                }
+            }
+            return real;
+        }
+
+        lock (_fallbackPerPlayerLock)
+        {
+            Dictionary<(long IdentityId, Type DataType), object> perComp = _fallbackPerPlayerData.GetValue(self, static _ => new Dictionary<(long IdentityId, Type DataType), object>());
+            if (!perComp.TryGetValue(key, out object? fallback))
             {
                 try
                 {
@@ -2072,8 +2177,9 @@ public static class CoopStabilityPatches
                 {
                     fallback = RuntimeHelpers.GetUninitializedObject(dataType);
                 }
-                _fallbackPerPlayerData[dataType] = fallback;
-                LogOnce("ppd_" + dataType.Name, $"[MapShield] Created fallback PerPlayerData<{dataType.Name}> while waiting for client replication (prevents M-map assertion crash).");
+                perComp[key] = fallback;
+                LogOnce($"ppd_{self.GetHashCode()}_{idValue}_{dataType.Name}",
+                    $"[MapShield] Created session-scoped fallback PerPlayerData<{dataType.Name}> for identity {idValue} while waiting for client replication.");
             }
             return fallback;
         }
@@ -2102,6 +2208,10 @@ public static class CoopStabilityPatches
                     _oreDetLocalCharField.SetValue(oreDetSys, targetDEntity);
                 }
             }
+
+            double maxActiveDetectorRange = 0;
+            Entity? activeDrillEntity = null;
+            HashSet<Entity>? activeDrillSet = null;
 
             if (localChar != null)
             {
@@ -2138,15 +2248,38 @@ public static class CoopStabilityPatches
 
                     if (shouldDetect)
                     {
+                        activeDrillEntity ??= toolEntity;
+                        activeDrillSet ??= new HashSet<Entity>(ReferenceEqualityComparer.Instance);
+                        activeDrillSet.Add(toolEntity);
+                        CoopClientOreSync.TrackClientDrill(toolEntity);
+                        if (detector.Range > maxActiveDetectorRange)
+                            maxActiveDetectorRange = detector.Range;
+
                         if (!hasTag)
                         {
                             toolEntity.Data.GetWritePtr<OreDetectionClientSessionComponent.DetectionEnabledTag>();
-                            LogOnce($"drill_fix_{toolEntity.GetHashCode()}", $"[OreDetector-Fix] Enabled DetectionEnabledTag on joined client hand drill ({toolEntity}).");
                         }
                         if (!detector.Enabled)
                         {
                             detector.SetEnabledLocally(true);
-                            LogOnce($"drill_on_{toolEntity.GetHashCode()}", $"[OreDetector-Fix] Activated OreDetectorComponent locally on hand drill (Range={detector.Range:F0}m).");
+                        }
+
+                        // Ensure GPSMarkerRenderSessionComponent tracks the drill's OreDetectorLocalHUDComponent
+                        OreDetectorLocalHUDComponent? hud = toolEntity.TryGet<OreDetectorLocalHUDComponent>();
+                        GPSMarkerRenderSessionComponent? gpsRender = clientSession.TryGet<GPSMarkerRenderSessionComponent>();
+                        if (hud != null && gpsRender != null)
+                        {
+                            try
+                            {
+                                FieldInfo? detSetField = typeof(GPSMarkerRenderSessionComponent).GetField("_oreDetectors", BindingFlags.NonPublic | BindingFlags.Instance);
+                                if (detSetField?.GetValue(gpsRender) is HashSet<OreDetectorLocalHUDComponent> set)
+                                {
+                                    set.Add(hud);
+                                }
+                            }
+                            catch
+                            {
+                            }
                         }
                     }
                     else
@@ -2163,25 +2296,66 @@ public static class CoopStabilityPatches
                 }
             }
 
+            // Deactivate any previously equipped drill entities that are no longer active (prevents stuck HUD markers after unequip).
+            CoopClientOreSync.DeactivateStaleClientDrills(activeDrillSet);
+
+            // Backfill GPSMarkerRenderSessionComponent camera/controller if LocalPlayerChanged signal fired out of order during client connect.
+            if (players?.LocalPlayerController != null)
+            {
+                GPSMarkerRenderSessionComponent? gpsRender = clientSession.TryGet<GPSMarkerRenderSessionComponent>();
+                if (gpsRender != null)
+                {
+                    try
+                    {
+                        FieldInfo? ctrlField = typeof(GPSMarkerRenderSessionComponent).GetField("_playerControllerComponent", BindingFlags.NonPublic | BindingFlags.Instance);
+                        FieldInfo? camField = typeof(GPSMarkerRenderSessionComponent).GetField("_cameraComponent", BindingFlags.NonPublic | BindingFlags.Instance);
+                        if (ctrlField?.GetValue(gpsRender) == null)
+                            ctrlField?.SetValue(gpsRender, players.LocalPlayerController);
+                        if (camField?.GetValue(gpsRender) == null)
+                        {
+                            var camComp = players.LocalPlayerController.CameraSystem?.RenderCameraEntity?.TryGet<Keen.Game2.Client.GameSystems.CameraSystems.CameraComponent>();
+                            if (camComp != null)
+                                camField?.SetValue(gpsRender, camComp);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
+            // Populate nearby PlanetCompositeOreDeposit entries on joined client planets (!SharingInProcess).
+            if (localChar != null)
+            {
+                CoopClientOreSync.SyncClientPlanetsAroundPlayer(clientSession, localChar, maxActiveDetectorRange > 0 ? maxActiveDetectorRange : 100.0, log);
+            }
+
+            CoopClientOreSync.CaptureAndMaybeLogDiagnostics(clientSession, localChar, activeDrillEntity, _config, log);
+
             // 2. Ensure ColonizationMapSessionComponent has non-null _discoveriesPlayerData & _gpsMarkersData
+            // Only query IPerPlayerData/IDiscoveries once IsReplicated == true to avoid pre-replication Assert/Fallback during loading.
             if (players != null && players.LocalPlayerIdentity.IsValid())
             {
-                ColonizationMapSessionComponent? colMap = clientSession.TryGet<ColonizationMapSessionComponent>();
-                if (colMap != null)
+                InProcessPerPlayerDataClientSessionComponent? ppdCli = clientSession.TryGet<InProcessPerPlayerDataClientSessionComponent>();
+                if (ppdCli != null && ppdCli.IsReplicated)
                 {
-                    if (_colMapDiscDataField?.GetValue(colMap) == null)
+                    ColonizationMapSessionComponent? colMap = clientSession.TryGet<ColonizationMapSessionComponent>();
+                    if (colMap != null)
                     {
-                        IDiscoveries? discoveries = clientSession.TryGet<IDiscoveries>();
-                        DiscoveriesPlayerData? dpd = discoveries?.GetDiscoveriesFor(players.LocalPlayerIdentity);
-                        if (dpd != null)
-                            _colMapDiscDataField?.SetValue(colMap, dpd);
-                    }
-                    if (_colMapGpsDataField?.GetValue(colMap) == null)
-                    {
-                        IPerPlayerData? ppd = clientSession.TryGet<IPerPlayerData>();
-                        object? gps = ppd?.GetPerPlayerData<Keen.Game2.Simulation.GameSystems.GPS.GPSMarkersData>(players.LocalPlayerIdentity);
-                        if (gps != null)
-                            _colMapGpsDataField?.SetValue(colMap, gps);
+                        if (_colMapDiscDataField?.GetValue(colMap) == null)
+                        {
+                            IDiscoveries? discoveries = clientSession.TryGet<IDiscoveries>();
+                            DiscoveriesPlayerData? dpd = discoveries?.GetDiscoveriesFor(players.LocalPlayerIdentity);
+                            if (dpd != null)
+                                _colMapDiscDataField?.SetValue(colMap, dpd);
+                        }
+                        if (_colMapGpsDataField?.GetValue(colMap) == null)
+                        {
+                            IPerPlayerData? ppd = clientSession.TryGet<IPerPlayerData>();
+                            object? gps = ppd?.GetPerPlayerData<Keen.Game2.Simulation.GameSystems.GPS.GPSMarkersData>(players.LocalPlayerIdentity);
+                            if (gps != null)
+                                _colMapGpsDataField?.SetValue(colMap, gps);
+                        }
                     }
                 }
             }
@@ -2449,6 +2623,7 @@ public static class CoopStabilityPatches
 
     private static async System.Threading.Tasks.Task RunSafeJoinViaCodeAsync(MainMenuComponent self, SessionJoinCode joinCode)
     {
+        long gen = CurrentSessionGeneration;
         try
         {
             var gameSessions = _mainMenuGameSessionsField?.GetValue(self) as IGameSessionsService;
@@ -2463,6 +2638,11 @@ public static class CoopStabilityPatches
             _log($"[JoinCodeShield] Searching Steam lobby for join code '{codeStr}'...");
 
             GameSessionID? foundSession = await gameSessions.TryFindSessionByCode(joinCode);
+            if (gen != CurrentSessionGeneration)
+            {
+                _log($"[JoinCodeShield] Session generation changed during lookup for '{codeStr}', aborting stale join.");
+                return;
+            }
             if ((object?)foundSession == null)
             {
                 _log($"[JoinCodeShield] No lobby found matching join code '{codeStr}'.");
@@ -2470,9 +2650,9 @@ public static class CoopStabilityPatches
             }
 
             GameSessionID selectedSession = SelectBestMatchingLobby(foundSession, codeStr);
-            if (_mainMenuDestroyedField?.GetValue(self) is true)
+            if (_mainMenuDestroyedField?.GetValue(self) is true || gen != CurrentSessionGeneration)
             {
-                _log($"[JoinCodeShield] MainMenuComponent destroyed while searching for '{codeStr}', aborting join.");
+                _log($"[JoinCodeShield] MainMenuComponent destroyed or session superseded while searching for '{codeStr}', aborting join.");
                 return;
             }
 
@@ -2557,17 +2737,11 @@ public static class CoopStabilityPatches
         const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
         const BindingFlags anyStatic = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
 
-        // Motion interpolation & 1-frame send cadence (eliminates jerky quantized player movement)
+        // Motion interpolation (disabled by default to prevent camera/movement extrapolation judder on clients)
         try
         {
-            if (_config.EnableMotionInterpolation)
-            {
-                if (!MotionInterpolationSettings.Instance.Interpolate)
-                {
-                    MotionInterpolationSettings.Instance.Interpolate = true;
-                }
-                _log($"[SyncBoost] MotionInterpolation={MotionInterpolationSettings.Instance.Interpolate}, SendIntervalFrames={ConstantDataSendFrequencyProvider.Instance.IntervalFrames}.");
-            }
+            MotionInterpolationSettings.Instance.Interpolate = _config.EnableMotionInterpolation;
+            _log($"[SyncBoost] MotionInterpolation={MotionInterpolationSettings.Instance.Interpolate}, SendIntervalFrames={ConstantDataSendFrequencyProvider.Instance.IntervalFrames}.");
         }
         catch (Exception ex)
         {
@@ -2631,8 +2805,9 @@ public static class CoopStabilityPatches
             {
                 // Pre-filter caches (FilterAndSendCommandBuffer)
                 _oopSessionCompProp = oopType.GetProperty("SessionComponent", anyInst);
-                _oopSessionCompField = oopType.GetField("SessionComponent", anyInst);
-                _oopNetIdMapperField = oopCompType.GetField("NetworkIdMapper", anyInst);
+                _oopSessionCompField = oopType.GetField("<SessionComponent>k__BackingField", anyInst) ?? oopType.GetField("SessionComponent", anyInst);
+                _oopNetIdMapperProp = oopCompType.GetProperty("NetworkIdMapper", anyInst);
+                _oopNetIdMapperField = oopCompType.GetField("<NetworkIdMapper>k__BackingField", anyInst) ?? oopCompType.GetField("NetworkIdMapper", anyInst);
                 _oopPipelineField = oopType.GetField("_pipeline", anyInst);
                 _oopGetOutboundFrameMethod = _oopPipelineField?.FieldType.GetMethod("GetOutboundFrame", anyInst);
                 Type? frameRecType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.OutOfProcessFrameRecording");
@@ -2731,6 +2906,106 @@ public static class CoopStabilityPatches
                     CoopDetour.PatchMethod(filterMethod, filterRepl, "OutOfProcessPeerTransport.FilterAndSendCommandBuffer", _log))
                 {
                     RuntimePatchesApplied++;
+                }
+
+                // Pre-dispatch sequential outbound signal validation & NoMatchingLocalPairingException recovery (Sec 3.3)
+                _recSignalNameField = recSigType?.GetField("Signal", anyInst);
+                _oopSeqCommField = oopType.GetField("_sequentialCommunication", anyInst);
+                FieldInfo? oopCtxField = oopType.GetField("_context", anyInst);
+                Type? seqCommType = _oopSeqCommField?.FieldType;
+                _seqSignalsField = seqCommType?.GetField("_signals", anyInst);
+                _seqCompletedField = seqCommType?.GetField("_completedStory", anyInst);
+                _seqMovedField = seqCommType?.GetField("_movedStory", anyInst);
+                _seqOrderField = seqCommType?.GetField("_sequence", anyInst);
+
+                MethodInfo? flushRepMethod = oopType.GetMethod("FlushReplicationQueue", anyInst);
+                MethodInfo? prepDataMethod = oopType.GetMethod("PrepareOutboundData", anyInst);
+                MethodInfo? buildCtxM = oopType.GetMethod("BuildContexts", anyInst);
+                MethodInfo? serClearMethod = seqCommType?.GetMethod("SerializeWithDataAndClear", anyInst);
+                MethodInfo? cleanDataMethod = oopType.GetMethod("CleanDataAfterOutboundSend", anyInst);
+                MethodInfo? dispSampledMethod = oopType.GetMethod("DispatchSampledData", anyInst);
+                MethodInfo? afterDispMethod = oopType.GetMethod("AfterDispatchMessages", anyInst);
+                MethodInfo? getCommM = oopType.GetProperty("Communication", anyInst)?.GetGetMethod(true);
+                MethodInfo? getRemUserM = oopType.GetProperty("RemoteUser", anyInst)?.GetGetMethod(true);
+                MethodInfo? sendMsgM = typeof(IPeerToPeerSession).GetMethod("SendMessage", new[] { typeof(GameServiceUser), typeof(ReadOnlySpan<byte>), typeof(byte), typeof(MessageReliability) });
+                MethodInfo? spanImplicitM = typeof(ReadOnlySpan<byte>).GetMethod("op_Implicit", new[] { typeof(byte[]) });
+                MethodInfo? dispMethod = oopType.GetMethod("DispatchMessages", anyInst);
+                MethodInfo? dispRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourOopDispatchMessages), anyStatic);
+
+                if (flushRepMethod != null && prepDataMethod != null && buildCtxM != null && serClearMethod != null &&
+                    cleanDataMethod != null && dispSampledMethod != null && afterDispMethod != null &&
+                    getCommM != null && getRemUserM != null && sendMsgM != null && spanImplicitM != null &&
+                    dispMethod != null && dispRepl != null && _oopSeqCommField != null && oopCtxField != null)
+                {
+                    var dmBatch = new DynamicMethod(
+                        "SE2Coop_OopRunDispatchBatch",
+                        typeof(void),
+                        new[] { typeof(object), typeof(bool) },
+                        oopType.Module,
+                        skipVisibility: true);
+                    ILGenerator ilB = dmBatch.GetILGenerator();
+                    LocalBuilder locT = ilB.DeclareLocal(oopType);
+                    LocalBuilder locData = ilB.DeclareLocal(prepDataMethod.ReturnType);
+                    LocalBuilder locCtxB = ilB.DeclareLocal(buildCtxM.ReturnType);
+                    LocalBuilder locBytes = ilB.DeclareLocal(typeof(byte[]));
+                    Label skipFlush = ilB.DefineLabel();
+                    Label skipSend = ilB.DefineLabel();
+
+                    ilB.Emit(OpCodes.Ldarg_0);
+                    ilB.Emit(OpCodes.Castclass, oopType);
+                    ilB.Emit(OpCodes.Stloc, locT);
+
+                    ilB.Emit(OpCodes.Ldarg_1);
+                    ilB.Emit(OpCodes.Brfalse_S, skipFlush);
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Call, flushRepMethod);
+                    ilB.MarkLabel(skipFlush);
+
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Call, prepDataMethod);
+                    ilB.Emit(OpCodes.Stloc, locData);
+
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Ldfld, oopCtxField);
+                    ilB.Emit(OpCodes.Call, buildCtxM);
+                    ilB.Emit(OpCodes.Stloc, locCtxB);
+
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Ldfld, _oopSeqCommField);
+                    ilB.Emit(OpCodes.Ldloc, locData);
+                    ilB.Emit(OpCodes.Ldloc, locCtxB);
+                    ilB.Emit(OpCodes.Call, serClearMethod);
+                    ilB.Emit(OpCodes.Stloc, locBytes);
+
+                    ilB.Emit(OpCodes.Ldloc, locBytes);
+                    ilB.Emit(OpCodes.Brfalse_S, skipSend);
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Call, getCommM);
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Call, getRemUserM);
+                    ilB.Emit(OpCodes.Ldloc, locBytes);
+                    ilB.Emit(OpCodes.Call, spanImplicitM);
+                    ilB.Emit(OpCodes.Ldc_I4_1);
+                    ilB.Emit(OpCodes.Ldc_I4_1);
+                    ilB.Emit(OpCodes.Callvirt, sendMsgM);
+                    ilB.Emit(OpCodes.Pop);
+                    ilB.MarkLabel(skipSend);
+
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Call, cleanDataMethod);
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Ldloc, locCtxB);
+                    ilB.Emit(OpCodes.Call, dispSampledMethod);
+                    ilB.Emit(OpCodes.Ldloc, locT);
+                    ilB.Emit(OpCodes.Callvirt, afterDispMethod);
+                    ilB.Emit(OpCodes.Ret);
+
+                    _oopDispatchBatchAction = (Action<object, bool>)dmBatch.CreateDelegate(typeof(Action<object, bool>));
+                    if (CoopDetour.PatchMethod(dispMethod, dispRepl, "OutOfProcessPeerTransport.DispatchMessages", _log))
+                    {
+                        RuntimePatchesApplied++;
+                    }
                 }
 
                 // Inbound ProcessFromRemote caches (suppresses 23,758 NoMatchingLocalPairingException stack-trace stalls)
@@ -2914,6 +3189,32 @@ public static class CoopStabilityPatches
                     {
                         RuntimePatchesApplied++;
                     }
+
+                    // Also patch ReadyToRun DCS InvocationStub so Crossgen2-inlined job dispatch cannot bypass ProcessFromRemote!
+                    Type instBindType = typeof(InstanceBind<>).MakeGenericType(oopCompType);
+                    MethodInfo? getBindInst = instBindType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod();
+                    MethodInfo? procFromRemStub = oopCompType.GetMethod("ProcessFromRemote_InvocationStub", anyStatic);
+                    MethodInfo? procFromRemStubRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourOopProcessFromRemoteInvocationStub), anyStatic);
+                    if (_oopCompTryGetTransportFunc != null && _oopCreateDeserializeCtxFunc != null &&
+                        getBindInst != null && procFromRemStub != null && procFromRemStubRepl != null)
+                    {
+                        var dmBind = new DynamicMethod(
+                            "SE2Coop_GetOopCompBindInstance",
+                            typeof(object),
+                            new[] { typeof(IntPtr) },
+                            instBindType.Module,
+                            skipVisibility: true);
+                        ILGenerator ilBind = dmBind.GetILGenerator();
+                        ilBind.Emit(OpCodes.Ldarg_0);
+                        ilBind.Emit(OpCodes.Call, getBindInst);
+                        ilBind.Emit(OpCodes.Ret);
+                        _getOopCompBindInstance = (GetBindInstanceDelegate)dmBind.CreateDelegate(typeof(GetBindInstanceDelegate));
+
+                        if (CoopDetour.PatchMethod(procFromRemStub, procFromRemStubRepl, "OutOfProcessPeerTransportSessionComponent.ProcessFromRemote_InvocationStub", _log))
+                        {
+                            RuntimePatchesApplied++;
+                        }
+                    }
                 }
             }
         }
@@ -3044,13 +3345,8 @@ public static class CoopStabilityPatches
                 return;
 
             bool isServer = _oopServerTransportType != null && _oopServerTransportType.IsInstanceOfType(self) && _oopServerIsReplicatedFunc != null;
-            object? netMapper = null;
-            if (isServer)
-            {
-                object? sessComp = _oopSessionCompProp?.GetValue(self) ?? _oopSessionCompField?.GetValue(self);
-                if (sessComp != null)
-                    netMapper = _oopNetIdMapperField?.GetValue(sessComp);
-            }
+            object? sessComp = _oopSessionCompProp?.GetValue(self) ?? _oopSessionCompField?.GetValue(self);
+            object? netMapper = sessComp != null ? (_oopNetIdMapperProp?.GetValue(sessComp) ?? _oopNetIdMapperField?.GetValue(sessComp)) : null;
 
             for (int i = 0; i < signals.Count; i++)
             {
@@ -3058,11 +3354,11 @@ public static class CoopStabilityPatches
                 if (boxedSignal == null)
                     continue;
 
-                if (isServer && ShouldFilterServerSignal(self, netMapper, boxedSignal))
+                if (ShouldFilterOutboundSignal(self, netMapper, isServer, boxedSignal, out string? filterReason))
                 {
                     long total = Interlocked.Increment(ref _filteredServerSignalsCount);
                     MaybeLogRateLimited(ref _lastFilteredSignalSummaryTicks,
-                        $"[NetPerf] Pre-filtered server signal(s) referencing unreplicated/removing entities (total={total}).");
+                        $"[NetPerf] Pre-filtered outbound signal(s) ({filterReason ?? "unpaired/unreplicated"}, total={total}).");
                     continue;
                 }
 
@@ -3075,8 +3371,139 @@ public static class CoopStabilityPatches
         }
     }
 
-    private static bool ShouldFilterServerSignal(object serverTransport, object? netMapper, object boxedSignal)
+    private static void DetourOopDispatchMessages(object self)
     {
+        if (self == null || _oopDispatchBatchAction == null)
+            return;
+
+        try
+        {
+            SanitizeQueuedOutboundSignals(self, dropAllEntitySignals: false);
+            _oopDispatchBatchAction(self, true);
+        }
+        catch (SerializationException ex) when (IsNoMatchingLocalPairing(ex))
+        {
+            RecordShieldCatch("OutOfProcessPeerTransport.DispatchMessages (unpaired outbound entity)", ex);
+            try
+            {
+                int dropped = SanitizeQueuedOutboundSignals(self, dropAllEntitySignals: true);
+                LogOnce("oop_outbound_recover_" + dropped,
+                    $"[OutboundSignalGuard] Recovered DispatchMessages batch after dropping {dropped} signal(s) with unmapped entity references.");
+                _oopDispatchBatchAction(self, false);
+            }
+            catch (Exception retryEx)
+            {
+                RecordShieldCatch("OutOfProcessPeerTransport.DispatchMessages (retry)", retryEx);
+                ForceClearSequentialCommunication(self);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("OutOfProcessPeerTransport.DispatchMessages", ex);
+        }
+    }
+
+    private static int SanitizeQueuedOutboundSignals(object transport, bool dropAllEntitySignals)
+    {
+        if (_oopSeqCommField?.GetValue(transport) is not object seqComm)
+            return 0;
+        if (_seqSignalsField?.GetValue(seqComm) is not IList signals || signals.Count == 0)
+            return 0;
+
+        bool isServer = _oopServerTransportType != null && _oopServerTransportType.IsInstanceOfType(transport) && _oopServerIsReplicatedFunc != null;
+        object? sessComp = _oopSessionCompProp?.GetValue(transport) ?? _oopSessionCompField?.GetValue(transport);
+        object? netMapper = sessComp != null ? (_oopNetIdMapperProp?.GetValue(sessComp) ?? _oopNetIdMapperField?.GetValue(sessComp)) : null;
+
+        var keepIndices = new List<bool>(signals.Count);
+        int dropped = 0;
+        for (int i = 0; i < signals.Count; i++)
+        {
+            object? sig = signals[i];
+            bool bad = sig == null ||
+                       (dropAllEntitySignals && SignalContainsAnyEntity(sig)) ||
+                       ShouldFilterOutboundSignal(transport, netMapper, isServer, sig, out _);
+            keepIndices.Add(!bad);
+            if (bad)
+                dropped++;
+        }
+
+        if (dropped == 0)
+            return 0;
+
+        IList? sequence = _seqOrderField?.GetValue(seqComm) as IList;
+        int seqSigCount = 0;
+        if (sequence != null && sequence.Count > 0)
+        {
+            for (int i = 0; i < sequence.Count; i++)
+            {
+                if (sequence[i] is { } v && Convert.ToInt32(v) == 0)
+                    seqSigCount++;
+            }
+        }
+
+        if (sequence != null && seqSigCount == signals.Count)
+        {
+            var keptSignals = new List<object>(signals.Count - dropped);
+            var keptSeq = new List<object>(sequence.Count);
+            int sigIdx = 0;
+            for (int i = 0; i < sequence.Count; i++)
+            {
+                object? seqVal = sequence[i];
+                int kind = seqVal != null ? Convert.ToInt32(seqVal) : -1;
+                if (kind == 0)
+                {
+                    if (sigIdx < signals.Count && keepIndices[sigIdx])
+                    {
+                        keptSignals.Add(signals[sigIdx]!);
+                        keptSeq.Add(seqVal!);
+                    }
+                    sigIdx++;
+                }
+                else if (seqVal != null)
+                {
+                    keptSeq.Add(seqVal);
+                }
+            }
+
+            signals.Clear();
+            foreach (object s in keptSignals) signals.Add(s);
+            sequence.Clear();
+            foreach (object q in keptSeq) sequence.Add(q);
+        }
+        else
+        {
+            for (int i = signals.Count - 1; i >= 0; i--)
+            {
+                if (!keepIndices[i])
+                    signals.RemoveAt(i);
+            }
+        }
+
+        long total = Interlocked.Add(ref _filteredServerSignalsCount, dropped);
+        MaybeLogRateLimited(ref _lastFilteredSignalSummaryTicks,
+            $"[OutboundSignalGuard] Dropped {dropped} queued signal(s) whose referenced entity lost network pairing before DispatchMessages (total={total}).");
+        return dropped;
+    }
+
+    private static void ForceClearSequentialCommunication(object transport)
+    {
+        try
+        {
+            if (_oopSeqCommField?.GetValue(transport) is not object seqComm)
+                return;
+            (_seqSignalsField?.GetValue(seqComm) as IList)?.Clear();
+            (_seqCompletedField?.GetValue(seqComm) as IList)?.Clear();
+            (_seqMovedField?.GetValue(seqComm) as IList)?.Clear();
+            (_seqOrderField?.GetValue(seqComm) as IList)?.Clear();
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool ShouldFilterOutboundSignal(object transport, object? netMapper, bool isServer, object boxedSignal, out string? reason)
+    {
+        reason = null;
         if (_recSignalArgsField?.GetValue(boxedSignal) is not IList args || args.Count == 0)
             return false;
 
@@ -3090,20 +3517,316 @@ public static class CoopStabilityPatches
             if (wrap != null)
             {
                 object? entityObj = _entityWrapEntityField?.GetValue(wrap);
-                if (entityObj != null && !_oopServerIsReplicatedFunc!(serverTransport, entityObj))
+                if (entityObj is Entity ent && !IsEntityValidForOutbound(transport, netMapper, isServer, ent, out reason))
                     return true;
             }
 
             object? objArg = _recArgObjField?.GetValue(arg);
             if (objArg != null)
             {
-                bool isTracked = objArg is Entity || (netMapper != null && _mapperHasIdOrRetiredFunc != null && _mapperHasIdOrRetiredFunc(netMapper, objArg));
-                if (isTracked && !_oopServerIsReplicatedFunc!(serverTransport, objArg))
+                if (objArg is Entity directEnt && !IsEntityValidForOutbound(transport, netMapper, isServer, directEnt, out reason))
+                    return true;
+
+                if (ObjectGraphHasBadEntity(objArg, transport, netMapper, isServer, depth: 0, new HashSet<object>(ReferenceEqualityComparer.Instance), out reason))
                     return true;
             }
         }
 
         return false;
+    }
+
+    private static string SafeEntityLabel(Entity ent)
+    {
+        try
+        {
+            return ent.Data.Scene != null ? ent.DebugName : $"DEntity({ent.DEntity})";
+        }
+        catch
+        {
+            return "Entity(uninitialized/dead)";
+        }
+    }
+
+    private static bool IsEntityValidForOutbound(object transport, object? netMapper, bool isServer, Entity ent, out string? reason)
+    {
+        if (EntityAllocator.IsStub(ent))
+        {
+            reason = null;
+            return true;
+        }
+
+        if (netMapper != null && _mapperHasIdOrRetiredFunc != null && !_mapperHasIdOrRetiredFunc(netMapper, ent))
+        {
+            reason = $"unpaired {SafeEntityLabel(ent)}";
+            return false;
+        }
+
+        if (isServer && _oopServerIsReplicatedFunc != null)
+        {
+            bool replicated;
+            try
+            {
+                replicated = _oopServerIsReplicatedFunc(transport, ent);
+            }
+            catch
+            {
+                replicated = false;
+            }
+            if (!replicated)
+            {
+                reason = $"unreplicated {SafeEntityLabel(ent)}";
+                return false;
+            }
+        }
+
+        reason = null;
+        return true;
+    }
+
+    private static bool ObjectGraphHasBadEntity(object root, object transport, object? netMapper, bool isServer, int depth, HashSet<object> visited, out string? reason)
+    {
+        reason = null;
+        if (depth >= 4 || !visited.Add(root))
+            return false;
+
+        Type t = root.GetType();
+        if (t.IsPrimitive || root is string || t.IsEnum)
+            return false;
+
+        if (root is Entity ent)
+            return !IsEntityValidForOutbound(transport, netMapper, isServer, ent, out reason);
+
+        if (root is IEnumerable enumerable)
+        {
+            int limit = 0;
+            foreach (object? item in enumerable)
+            {
+                if (++limit > 64) break;
+                if (item != null && ObjectGraphHasBadEntity(item, transport, netMapper, isServer, depth + 1, visited, out reason))
+                    return true;
+            }
+            return false;
+        }
+
+        if (t.Namespace?.StartsWith("Keen.", StringComparison.Ordinal) == true)
+        {
+            foreach (FieldInfo f in t.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+            {
+                if (f.FieldType.IsPrimitive || f.FieldType == typeof(string) || f.FieldType.IsEnum)
+                    continue;
+                object? val = f.GetValue(root);
+                if (val != null && ObjectGraphHasBadEntity(val, transport, netMapper, isServer, depth + 1, visited, out reason))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool SignalContainsAnyEntity(object boxedSignal)
+    {
+        if (_recSignalArgsField?.GetValue(boxedSignal) is not IList args)
+            return false;
+        for (int i = 0; i < args.Count; i++)
+        {
+            object? arg = args[i];
+            if (arg == null) continue;
+            object? wrap = _recArgEntityWrapField?.GetValue(arg);
+            if (wrap != null && _entityWrapEntityField?.GetValue(wrap) is Entity)
+                return true;
+            object? objArg = _recArgObjField?.GetValue(arg);
+            if (objArg is Entity)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool TryPreReserveFloraPhysicsDataTypes()
+    {
+        if (_floraDataTypesReserved)
+            return true;
+
+        // Never invoke RuntimeComponentInfo.For before MetadataManager has an active context,
+        // otherwise GetActiveContext() would prematurely lock MetadataManager to the entry assembly alone.
+        if (Singleton<MetadataManager>.Instance.ActiveContext == null)
+            return false;
+
+        try
+        {
+            // ComponentInfoIndexer is only registered once VRage.DCS + game bundles have been pushed into MetadataManager.
+            RuntimeComponentInfo rci = RuntimeComponentInfo.For(typeof(PlanetFloraSectorPhysicsComponent));
+            int[] current = rci.ReservedTypeIds;
+            int asymId = RuntimeDataInfo.Of(typeof(AsymmetricDestructionData)).TypeId;
+            int minVelId = RuntimeDataInfo.Of(typeof(BreakableBodyMinVelocityOverride)).TypeId;
+
+            if (Array.IndexOf(current, asymId) < 0 || Array.IndexOf(current, minVelId) < 0)
+            {
+                var list = new List<int>(current.Length + 2);
+                list.AddRange(current);
+                if (!list.Contains(asymId)) list.Add(asymId);
+                if (!list.Contains(minVelId)) list.Add(minVelId);
+
+                FieldInfo? f = typeof(RuntimeComponentInfo).GetField("_reservedTypeIds", BindingFlags.NonPublic | BindingFlags.Instance);
+                f?.SetValue(rci, list.ToArray());
+            }
+
+            _floraDataTypesReserved = true;
+            LogOnce("flora_prereserve", $"[FloraFix] Pre-reserved AsymmetricDestructionData({asymId}) & BreakableBodyMinVelocityOverride({minVelId}) slots on PlanetFloraSectorPhysicsComponent.");
+            return true;
+        }
+        catch (KeyNotFoundException)
+        {
+            // MetadataContext has not finished loading ComponentInfoIndexer yet; retry on subsequent OnMetadataReady.
+            return false;
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("TryPreReserveFloraPhysicsDataTypes", ex);
+            return false;
+        }
+    }
+
+    private static void DetourPlanetFloraSectorPhysicsInit(object selfObj, object obObj)
+    {
+        if (selfObj is not PlanetFloraSectorPhysicsComponent self || obObj is not PlanetFloraSectorPhysicsComponentObjectBuilder ob)
+            return;
+
+        int maxSubColliders = ob.MaxSubColliders == 0 ? 20000 : ob.MaxSubColliders;
+        _floraMaxSubCollidersField?.SetValue(self, maxSubColliders);
+
+        if (_floraPhysicsField?.GetValue(self) is IPhysics physics)
+        {
+            ICompoundCollider? collider = physics.AllocateCollider<DynamicCompoundColliderArgs>(new DynamicCompoundColliderArgs(maxSubColliders)) as ICompoundCollider;
+            if (collider == null)
+            {
+                throw new InvalidOperationException("Could not allocate dynamic compound collider for PlanetFloraSectorPhysicsComponent.");
+            }
+            _floraColliderField?.SetValue(self, collider);
+        }
+
+        if (self.Entity == null)
+        {
+            RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init (null Entity)", null);
+            return;
+        }
+
+        DEntityContext ctx = self.Entity.Data;
+        if (ctx.Scene == null || ctx.Entity == DEntity.Empty)
+        {
+            RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init (null DEntityContext.Scene)", null);
+            return;
+        }
+
+        _floraBaseRigidBodyInitAction?.Invoke(self, ob);
+
+        if (_floraConfigField?.GetValue(self) is not FloraConfiguration floraCfg)
+            return;
+
+        if (floraCfg.AsymmetricDestructionDefinition != null)
+        {
+            try
+            {
+                ctx.Set(AsymmetricDestructionData.FromDefinition(floraCfg.AsymmetricDestructionDefinition));
+            }
+            catch (NullReferenceException ex)
+            {
+                RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init(AsymmetricDestructionData)", ex);
+            }
+        }
+
+        if (floraCfg.DefaultSafeSpeedOverride.HasValue)
+        {
+            try
+            {
+                ctx.Set(new BreakableBodyMinVelocityOverride
+                {
+                    Velocity = floraCfg.DefaultSafeSpeedOverride.Value
+                });
+            }
+            catch (NullReferenceException ex)
+            {
+                RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init(BreakableBodyMinVelocityOverride)", ex);
+            }
+        }
+    }
+
+    private static void DetourReconnectUnsubscribeFromNetworking(object self)
+    {
+        if (self == null)
+            return;
+
+        // Invoked on both Disconnect/Destroy and ClientConnected -> safe boundary to rotate session generation & clear session fallbacks.
+        AdvanceSessionGeneration();
+        ClearSessionScopedFallbacks();
+
+        try
+        {
+            if (_reconnectHandlingFlagField != null)
+            {
+                object? flagObj = _reconnectHandlingFlagField.GetValue(self);
+                if (flagObj is AtomicFlag flag)
+                {
+                    flag.Clear();
+                    _reconnectHandlingFlagField.SetValue(self, flag);
+                }
+            }
+
+            if (_reconnectSubNetCompField?.GetValue(self) is not Component netComp)
+                return;
+
+            Entity? entity = netComp.Entity;
+            if (entity == null || !EntityInternalSignalsApi.Constructed(entity))
+            {
+                LogOnce("relog_unsub_guard", "[RelogShield] Guarded ReconnectComponent.UnsubscribeFromNetworking on already-destroyed previous GameClient entity (prevents fast-relog crash).");
+                return;
+            }
+
+            if (_reconnectDisconnectSigType != null && _reconnectDisconnectDelType != null && _reconnectOnDisconnectMethod != null)
+            {
+                Delegate del = Delegate.CreateDelegate(_reconnectDisconnectDelType, self, _reconnectOnDisconnectMethod);
+                EntityInternalSignalsApi.Unsubscribe(entity, _reconnectDisconnectSigType, del);
+            }
+
+            if (_reconnectShutdownSigType != null && _reconnectShutdownDelType != null && _reconnectOnShutdownMethod != null)
+            {
+                Delegate del = Delegate.CreateDelegate(_reconnectShutdownDelType, self, _reconnectOnShutdownMethod);
+                EntityInternalSignalsApi.Unsubscribe(entity, _reconnectShutdownSigType, del);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("ReconnectComponent.UnsubscribeFromNetworking", ex);
+        }
+        finally
+        {
+            try
+            {
+                _reconnectSubNetCompField?.SetValue(self, null);
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static unsafe void DetourOopProcessFromRemoteInvocationStub(byte** dataPointers, int loops, Scene scene, object jobContext)
+    {
+        if (dataPointers == null || loops <= 0 || _getOopCompBindInstance == null)
+            return;
+
+        int* strides = (int*)dataPointers[-1];
+        while (true)
+        {
+            object? comp = _getOopCompBindInstance((IntPtr)dataPointers[1]);
+            if (comp != null)
+            {
+                DetourOopProcessFromRemote(comp);
+            }
+            if (--loops == 0)
+                break;
+
+            *dataPointers += *strides;
+            dataPointers[1] += strides[1];
+        }
     }
 
     private static unsafe void DetourOopProcessFromRemote(object self)
