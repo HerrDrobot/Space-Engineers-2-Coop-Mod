@@ -123,7 +123,10 @@ static class Program
         CoopStabilityPatches.EnsureFloraPhysicsDataTypesReserved();
         Console.WriteLine($"PatchesApplied={CoopStabilityPatches.RuntimePatchesApplied}");
         if (logs.Any(l => l.Contains("[DETOUR-FAIL]") || l.Contains("[PATCH-ERR]") ||
-                         (l.Contains("[DETOUR-SKIP]") && !l.Contains("SteamPeerToPeerSession."))))
+                         (l.Contains("[DETOUR-SKIP]") && !l.Contains("SteamPeerToPeerSession.") && !l.Contains("ClientObservedCollection.UpdateFromRemote"))))
+            return 1;
+        if (logs.Any(l => l.Contains("[DETOUR-SKIP] ClientObservedCollection.UpdateFromRemote")) &&
+            !logs.Any(l => l.Contains("[DETOUR-OK] ClientObservedCollection.UpdateFromRemote")))
             return 1;
 
         bool aInt = (bool)canSer.Invoke(null, new object[] { typeof(int) })!;
@@ -845,6 +848,32 @@ static class Program
             return 56;
         }
         Console.WriteLine("TerminalInventoryInteraction.TransferItemAsync x64 ABI & CrashShield: OK");
+
+        // 17) ClientObservedCollection.UpdateFromRemote OOB Remove CrashShield
+        Type? cocType = typeof(Keen.VRage.Multiplayer.Replications.ObservableObjectReplicationSessionComponent)
+            .GetNestedType("ClientObservedCollection", BindingFlags.Public | BindingFlags.NonPublic);
+        if (cocType == null)
+        {
+            Console.WriteLine("FAIL: ClientObservedCollection type not found.");
+            return 57;
+        }
+        object cocInst = RuntimeHelpers.GetUninitializedObject(cocType);
+        var obsList = new System.Collections.ObjectModel.ObservableCollection<string> { "a", "b" };
+        cocType.GetProperty("Source", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(cocInst, obsList);
+        MethodInfo updateFromRemote = cocType.GetMethod("UpdateFromRemote", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+        updateFromRemote.Invoke(cocInst, new object[] { Keen.VRage.Multiplayer.Replications.ReplicatedCollectionChange.Remove(5, 1) });
+        if (obsList.Count != 2)
+        {
+            Console.WriteLine($"FAIL: OOB Remove modified list unexpectedly (count={obsList.Count}).");
+            return 58;
+        }
+        updateFromRemote.Invoke(cocInst, new object[] { Keen.VRage.Multiplayer.Replications.ReplicatedCollectionChange.Remove(0, 1) });
+        if (obsList.Count != 1 || obsList[0] != "b")
+        {
+            Console.WriteLine($"FAIL: Valid Remove did not update list properly (count={obsList.Count}).");
+            return 59;
+        }
+        Console.WriteLine("ClientObservedCollection.UpdateFromRemote OOB guard & CrashShield: OK");
 
         return 0;
     }

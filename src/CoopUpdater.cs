@@ -261,11 +261,18 @@ internal sealed class CoopUpdater : IDisposable
 
 	internal static string SelectMatchingReleaseAssetUrl(JsonElement assetsEl, string version)
 	{
+		return SelectMatchingReleaseAsset(assetsEl, version, out _);
+	}
+
+	private static string SelectMatchingReleaseAsset(JsonElement assetsEl, string version, out string sha256)
+	{
+		sha256 = string.Empty;
 		if (assetsEl.ValueKind != JsonValueKind.Array)
 			return string.Empty;
 
 		string exactName = $"{ModInfo.ZipAssetPrefix}{version}.zip";
 		string prefixFallbackUrl = string.Empty;
+		string prefixFallbackSha = string.Empty;
 
 		foreach (JsonElement asset in assetsEl.EnumerateArray())
 		{
@@ -274,21 +281,45 @@ internal sealed class CoopUpdater : IDisposable
 			if (string.IsNullOrWhiteSpace(dl) || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
 				continue;
 
+			string digestSha = ExtractAssetSha256(asset);
+
 			if (string.Equals(name, exactName, StringComparison.OrdinalIgnoreCase))
+			{
+				sha256 = digestSha;
 				return dl;
+			}
 
 			if (string.IsNullOrEmpty(prefixFallbackUrl) && name.StartsWith(ModInfo.ZipAssetPrefix, StringComparison.OrdinalIgnoreCase))
+			{
 				prefixFallbackUrl = dl;
+				prefixFallbackSha = digestSha;
+			}
 		}
 
+		sha256 = prefixFallbackSha;
 		return prefixFallbackUrl;
+	}
+
+	private static string ExtractAssetSha256(JsonElement asset)
+	{
+		if (!asset.TryGetProperty("digest", out JsonElement digestEl) || digestEl.ValueKind != JsonValueKind.String)
+			return string.Empty;
+		string raw = (digestEl.GetString() ?? string.Empty).Trim();
+		if (raw.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+			raw = raw.Substring("sha256:".Length).Trim();
+		return IsValidSha256Hex(raw) ? raw : string.Empty;
 	}
 
 	private async Task<RemoteReleaseInfo?> TryFetchFromReleasesApiAsync(string url)
 	{
 		try
 		{
-			using HttpResponseMessage resp = await SharedHttpClient.GetAsync(url).ConfigureAwait(false);
+			string fetchUrl = url;
+			if (fetchUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase) && !fetchUrl.Contains("?"))
+			{
+				fetchUrl = $"{fetchUrl}?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
+			}
+			using HttpResponseMessage resp = await SharedHttpClient.GetAsync(fetchUrl).ConfigureAwait(false);
 			if (resp.StatusCode == HttpStatusCode.NotFound || resp.StatusCode == HttpStatusCode.Forbidden || resp.StatusCode == (HttpStatusCode)429)
 			{
 				_log($"GitHub Releases API returned {(int)resp.StatusCode}; falling back to version.json.");
@@ -314,8 +345,9 @@ internal sealed class CoopUpdater : IDisposable
 
 			string htmlUrl = root.TryGetProperty("html_url", out JsonElement htmlEl) ? (htmlEl.GetString() ?? string.Empty) : string.Empty;
 			string body = root.TryGetProperty("body", out JsonElement bodyEl) ? (bodyEl.GetString() ?? string.Empty) : string.Empty;
+			string assetSha = string.Empty;
 			string downloadUrl = root.TryGetProperty("assets", out JsonElement assetsEl)
-				? SelectMatchingReleaseAssetUrl(assetsEl, version)
+				? SelectMatchingReleaseAsset(assetsEl, version, out assetSha)
 				: string.Empty;
 
 			return new RemoteReleaseInfo
@@ -323,7 +355,8 @@ internal sealed class CoopUpdater : IDisposable
 				Version = version,
 				DownloadUrl = downloadUrl,
 				ReleasePageUrl = htmlUrl,
-				ReleaseNotes = body
+				ReleaseNotes = body,
+				ZipSha256 = assetSha
 			};
 		}
 		catch (Exception ex)
@@ -337,7 +370,12 @@ internal sealed class CoopUpdater : IDisposable
 	{
 		try
 		{
-			using HttpResponseMessage resp = await SharedHttpClient.GetAsync(url).ConfigureAwait(false);
+			string fetchUrl = url;
+			if (fetchUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase) && !fetchUrl.Contains("?"))
+			{
+				fetchUrl = $"{fetchUrl}?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
+			}
+			using HttpResponseMessage resp = await SharedHttpClient.GetAsync(fetchUrl).ConfigureAwait(false);
 			if (!resp.IsSuccessStatusCode)
 			{
 				return null;

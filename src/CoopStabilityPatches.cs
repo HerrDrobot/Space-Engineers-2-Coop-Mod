@@ -104,6 +104,7 @@ public static class CoopStabilityPatches
     private static bool _gcnPatchesInstalled;
     private static bool _windTurbinePatchInstalled;
     private static bool _transferItemPatchInstalled;
+    private static bool _cocUpdatePatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -227,6 +228,10 @@ public static class CoopStabilityPatches
     // WindTurbineIndicatorComponent.UpdateState guard (prevents "Data not found" crash on FunctionalProperty replication)
     private delegate void WindTurbineUpdateState2Delegate(object instance, in Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbineDynamicData dyn, Keen.VRage.DCS.Accessors.Optional<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Production.WindTurbineComponent.WindTurbinePlacementData> placement);
     private static WindTurbineUpdateState2Delegate? _windTurbineUpdateState2;
+
+    // ClientObservedCollection.UpdateFromRemote bounds-guard & CrashShield (prevents host/client FirstAssertionException on disconnect/leave)
+    private static PropertyInfo? _cocSourceProp;
+    private static FieldInfo? _cocReplicatingField;
     // GameClientNetworkingComponent 30s-hello-timeout & disposal safety caches
     private static FieldInfo? _gcnCommsField;
     private static FieldInfo? _gcnServerField;
@@ -1916,6 +1921,26 @@ public static class CoopStabilityPatches
                     }
                 }
             }
+
+            // 16. ClientObservedCollection.UpdateFromRemote bounds-guard & CrashShield
+            // Prevents ArgumentOutOfRangeException -> NetworkStoryMethodBuilder.SetException -> FirstAssertionException crash when a player leaves/disconnects.
+            if (!_cocUpdatePatchInstalled && _config.EnableCrashShield)
+            {
+                Type? cocType = typeof(Keen.VRage.Multiplayer.Replications.ObservableObjectReplicationSessionComponent)
+                    .GetNestedType("ClientObservedCollection", BindingFlags.Public | BindingFlags.NonPublic);
+                MethodInfo? updateFromRemoteMethod = cocType?.GetMethod("UpdateFromRemote", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo? cocRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourClientObservedCollectionUpdateFromRemote), BindingFlags.NonPublic | BindingFlags.Static);
+                if (cocType != null && updateFromRemoteMethod != null && cocRepl != null)
+                {
+                    _cocSourceProp = cocType.GetProperty("Source", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _cocReplicatingField = cocType.GetField("_isCurrentlyReplicatingChanges", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (CoopDetour.PatchMethod(updateFromRemoteMethod, cocRepl, "ClientObservedCollection.UpdateFromRemote", _log))
+                    {
+                        RuntimePatchesApplied++;
+                        _cocUpdatePatchInstalled = true;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -1959,6 +1984,93 @@ public static class CoopStabilityPatches
         {
             RecordShieldCatch("TerminalInventoryInteraction.TransferItemAsync", ex);
             return null;
+        }
+    }
+
+    internal static void DetourClientObservedCollectionUpdateFromRemote(
+        object self,
+        Keen.VRage.Multiplayer.Replications.ReplicatedCollectionChange change)
+    {
+        if (self == null)
+            return;
+
+        IList? source = _cocSourceProp?.GetValue(self) as IList;
+        if (source == null)
+            return;
+
+        _cocReplicatingField?.SetValue(self, true);
+        try
+        {
+            switch (change.Kind)
+            {
+                case Keen.VRage.Multiplayer.Replications.CollectionChangeKind.Add:
+                {
+                    if (change.NewItems == null)
+                        return;
+                    int count = change.NewItems.Count;
+                    for (int j = 0; j < count; j++)
+                    {
+                        int idx = change.StartingIndex + j;
+                        if (idx < 0) idx = 0;
+                        if (idx > source.Count) idx = source.Count;
+                        source.Insert(idx, change.NewItems[j]);
+                    }
+                    break;
+                }
+                case Keen.VRage.Multiplayer.Replications.CollectionChangeKind.Remove:
+                {
+                    for (int k = 0; k < change.RemoveCount; k++)
+                    {
+                        if (change.StartingIndex < 0 || change.StartingIndex >= source.Count)
+                        {
+                            RecordShieldCatch($"ClientObservedCollection.UpdateFromRemote (Remove OOB idx={change.StartingIndex}, count={source.Count}, type={source.GetType().Name})", null);
+                            break;
+                        }
+                        source.RemoveAt(change.StartingIndex);
+                    }
+                    break;
+                }
+                case Keen.VRage.Multiplayer.Replications.CollectionChangeKind.Replace:
+                {
+                    if (change.NewItems == null)
+                        return;
+                    int count = change.NewItems.Count;
+                    for (int i = 0; i < count; i++)
+                    {
+                        int idx = change.StartingIndex + i;
+                        if (idx < 0 || idx >= source.Count)
+                        {
+                            RecordShieldCatch($"ClientObservedCollection.UpdateFromRemote (Replace OOB idx={idx}, count={source.Count}, type={source.GetType().Name})", null);
+                            continue;
+                        }
+                        source[idx] = change.NewItems[i];
+                    }
+                    break;
+                }
+                case Keen.VRage.Multiplayer.Replications.CollectionChangeKind.Reset:
+                {
+                    source.Clear();
+                    if (change.NewItems != null)
+                    {
+                        foreach (object? newItem in change.NewItems)
+                        {
+                            source.Add(newItem);
+                        }
+                    }
+                    break;
+                }
+                default:
+                    RecordShieldCatch($"ClientObservedCollection.UpdateFromRemote (Unknown kind={change.Kind})", null);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("ClientObservedCollection.UpdateFromRemote", ex);
+        }
+        finally
+        {
+            _cocReplicatingField?.SetValue(self, false);
         }
     }
 
@@ -4397,7 +4509,7 @@ public static class CoopStabilityPatches
     }
 
     private static readonly ConditionalWeakTable<object, Queue<DeferredOopPacket>> _deferredOopPackets = new();
-    private const double OopProcessBudgetMs = 4.0;
+    private const double OopProcessBudgetMs = 16.0;
     private const int MaxDeferredOopPackets = 256;
 
     internal static int GetDeferredPacketCount(object sessionComp)
@@ -4488,23 +4600,31 @@ public static class CoopStabilityPatches
                     if (hasDeferredBacklog || overBudget)
                     {
                         deferredQueue ??= _deferredOopPackets.GetOrCreateValue(self);
-                        int qCount;
+                        DeferredOopPacket? oldestToDrain = null;
                         lock (deferredQueue)
                         {
-                            if (deferredQueue.Count < MaxDeferredOopPackets)
+                            if (deferredQueue.Count >= MaxDeferredOopPackets)
                             {
-                                deferredQueue.Enqueue(new DeferredOopPacket
-                                {
-                                    RemotePeer = message.RemotePeer,
-                                    Payload = contents.ToArray()
-                                });
-                                qCount = deferredQueue.Count;
-                                continue;
+                                // Preserve strict channel-1 FIFO: drain oldest deferred packet BEFORE enqueuing the new one.
+                                oldestToDrain = deferredQueue.Dequeue();
                             }
-                            qCount = deferredQueue.Count;
+                            deferredQueue.Enqueue(new DeferredOopPacket
+                            {
+                                RemotePeer = message.RemotePeer,
+                                Payload = contents.ToArray()
+                            });
                         }
-                        // Queue at cap: fall through and process synchronously rather than dropping or growing unboundedly
-                        _ = qCount;
+                        if (oldestToDrain != null)
+                        {
+                            object? drainTransport = _oopCompTryGetTransportFunc?.Invoke(self, oldestToDrain.RemotePeer);
+                            if (drainTransport != null)
+                            {
+                                chunksProcessed += ProcessOopPacket(drainTransport, oldestToDrain.Payload);
+                            }
+                            packetsProcessed++;
+                            bytesProcessed += oldestToDrain.Payload.Length;
+                        }
+                        continue;
                     }
 
                     object? transport = _oopCompTryGetTransportFunc?.Invoke(self, message.RemotePeer);
