@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using Keen.Game2.Client.GameSystems.Colonization;
 using Keen.Game2.Client.RuntimeSystems;
 using Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents;
@@ -119,9 +120,10 @@ static class Program
         Console.WriteLine($"BEFORE: int={bInt}, string={bStr}, Entity={bEnt}, object={bObj}, GameOptions={bGameOpt}");
 
         CoopStabilityPatches.OnMetadataReady();
+        CoopStabilityPatches.EnsureFloraPhysicsDataTypesReserved();
         Console.WriteLine($"PatchesApplied={CoopStabilityPatches.RuntimePatchesApplied}");
         if (logs.Any(l => l.Contains("[DETOUR-FAIL]") || l.Contains("[PATCH-ERR]") ||
-                         (l.Contains("[DETOUR-SKIP]") && !l.Contains("SteamPeerToPeerSession.SendMessage"))))
+                         (l.Contains("[DETOUR-SKIP]") && !l.Contains("SteamPeerToPeerSession."))))
             return 1;
 
         bool aInt = (bool)canSer.Invoke(null, new object[] { typeof(int) })!;
@@ -308,7 +310,7 @@ static class Program
 
     static int RunExtendedAuditTests(string gameDir, Assembly mpAsm, Assembly voxelsAsm, List<string> logs)
     {
-        // 1. Flora Physics Pre-Reserve + Init guard (prevents PlanetFloraSector_ServerComposition NRE)
+        // 1. Flora Physics Pre-Reserve + Init guard + Rollback (prevents PlanetFloraSector_ServerComposition NRE & collider leak)
         Type? floraPhysType = voxelsAsm.GetType("Keen.VRage.Voxels.Components.Flora.PlanetFloraSectorPhysicsComponent", false);
         Type? floraObType = voxelsAsm.GetType("Keen.VRage.Voxels.Components.Flora.PlanetFloraSectorPhysicsComponentObjectBuilder", false);
         if (floraPhysType == null || floraObType == null) return 20;
@@ -325,12 +327,31 @@ static class Program
                 return 21;
             }
         }
+        var floraStatus = CoopDetour.GetPatchStatuses().FirstOrDefault(r => r.Label == "PlanetFloraSectorPhysicsComponent.Init");
+        if (floraStatus.Status != CoopPatchStatus.Applied)
+        {
+            Console.WriteLine($"FAIL: PlanetFloraSectorPhysicsComponent.Init status={floraStatus.Status}");
+            return 21;
+        }
         object uninitFlora = RuntimeHelpers.GetUninitializedObject(floraPhysType);
         object floraOb = Activator.CreateInstance(floraObType)!;
-        // Should not throw NRE when Data/Scene/Entity are uninitialized on aborted parallel bundle
-        floraPhysType.GetMethod("Init", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { floraObType }, null)
-            ?.Invoke(uninitFlora, new[] { floraOb });
-        Console.WriteLine("PlanetFloraSectorPhysicsComponent PreReserve & Init guard: OK");
+        bool invalidCtxThrew = false;
+        try
+        {
+            floraPhysType.GetMethod("Init", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { floraObType }, null)
+                ?.Invoke(uninitFlora, new[] { floraOb });
+        }
+        catch (TargetInvocationException tie) when (tie.InnerException is InvalidOperationException)
+        {
+            invalidCtxThrew = true;
+        }
+        object? leakedCollider = floraPhysType.GetField("_floraCollider", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(uninitFlora);
+        if (!invalidCtxThrew || leakedCollider != null)
+        {
+            Console.WriteLine($"FAIL: PlanetFloraSectorPhysicsComponent.Init invalid ctx threw={invalidCtxThrew}, leakedCollider={leakedCollider != null}");
+            return 21;
+        }
+        Console.WriteLine("PlanetFloraSectorPhysicsComponent PreReserve, Init error contract & no-leak guard: OK");
 
         // 2. OutOfProcessPeerTransport.DispatchMessages detour + Signal outbound sanitization
         Type? oopBase = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.OutOfProcessPeerTransport", false);
@@ -423,19 +444,135 @@ static class Program
         }
         Console.WriteLine("TryGetPeerSteamIdentity _impl unwrap: OK");
 
-        // 6. ProcessReplicationDestruction does NOT emit BatchAck on DestroyObjectsAsync failure
+        // 6. ProcessReplicationDestruction real handler/mapper/ACK & No-ACK on sync/async failure
         Type? cliTransportType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.Client.OutOfProcessClientPeerTransport", false);
-        if (cliTransportType == null) return 30;
+        Type? cliCompType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.Client.OutOfProcessClientPeerTransportSessionComponent", false);
+        Type? netIdType = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.NetworkId", false);
+        Type? iHandlerOpen = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.IReplicationHandler`1", false);
+        if (cliTransportType == null || cliCompType == null || netIdType == null || iHandlerOpen == null) return 30;
         var destroyStatus = statusRecs.FirstOrDefault(r => r.Label == "OutOfProcessClientPeerTransport.ProcessReplicationDestruction<TObject>");
         if (destroyStatus.Status != CoopPatchStatus.Applied) return 31;
-        // Pass uninitialized cliTransport missing _client; with valid message _deferConfirmMethod must NOT throw & no ack sent
+
         var oopCli = RuntimeHelpers.GetUninitializedObject(cliTransportType);
-        MethodInfo closedProcDest = cliTransportType.GetMethod("ProcessReplicationDestruction", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.MakeGenericMethod(typeof(ObservableObject));
+        var cliComp = RuntimeHelpers.GetUninitializedObject(cliCompType);
+        var cliNetMapper = Activator.CreateInstance(mapperType, true)!;
+        compMapperFld!.SetValue(cliComp, cliNetMapper);
+        cliTransportType.GetField("<Client>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)?.SetValue(oopCli, cliComp);
+        var cliSeqComm = Activator.CreateInstance(seqCommType, nonPublic: true)!;
+        oopBase.GetField("_sequentialCommunication", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(oopCli, cliSeqComm);
+
+        // Find BatchAck list on SequentialCommunication to verify whether DeferObjectBatchConfirmationAsync emits an ACK
+        var ackListField = seqCommType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+            .FirstOrDefault(f => typeof(IList).IsAssignableFrom(f.FieldType) && f.Name != "_signals" && f.Name != "_sequence");
+        IList? ackList = ackListField?.GetValue(cliSeqComm) as IList;
+
+        Type closedHandlerIface = iHandlerOpen.MakeGenericType(typeof(TestObsObj));
+        var handlerProxy = DispatchProxy.Create(closedHandlerIface, typeof(MockDestroyHandlerProxy))!;
+        var handlerCtl = (MockDestroyHandlerProxy)handlerProxy;
+
+        // Wire _handlers dictionary on cliComp if present
+        var handlersDictField = oopCompType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+            .Concat(cliCompType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+            .FirstOrDefault(f => typeof(IDictionary).IsAssignableFrom(f.FieldType) &&
+                                 f.FieldType.IsGenericType &&
+                                 f.FieldType.GetGenericArguments()[0] == typeof(Type));
+        if (handlersDictField != null)
+        {
+            var dict = handlersDictField.GetValue(cliComp) as IDictionary ?? (IDictionary)Activator.CreateInstance(handlersDictField.FieldType)!;
+            handlersDictField.SetValue(cliComp, dict);
+            dict[typeof(TestObsObj)] = handlerProxy;
+        }
+
+        MethodInfo closedProcDest = cliTransportType.GetMethod("ProcessReplicationDestruction", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.MakeGenericMethod(typeof(TestObsObj));
         Type destroyMsgGeneric = closedProcDest.GetParameters()[0].ParameterType;
-        object destroyMsg = RuntimeHelpers.GetUninitializedObject(destroyMsgGeneric);
-        destroyMsgGeneric.GetField("<BatchNumber>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)?.SetValue(destroyMsg, 77UL);
-        closedProcDest.Invoke(oopCli, new object[] { destroyMsg });
-        Console.WriteLine("ProcessReplicationDestruction failure guard: OK");
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        var netIdCtor = netIdType.GetConstructor(anyInst, null, new[] { typeof(uint) }, null);
+        object MakeNetId(uint v)
+        {
+            if (netIdCtor != null) return netIdCtor.Invoke(new object[] { v });
+            object boxed = RuntimeHelpers.GetUninitializedObject(netIdType);
+            var f = netIdType.GetFields(anyInst).FirstOrDefault(x => x.FieldType == typeof(uint) || x.FieldType == typeof(int));
+            f?.SetValue(boxed, f.FieldType == typeof(uint) ? (object)v : (int)v);
+            return boxed;
+        }
+        var mapperAdd = mapperType.GetMethods(anyInst).FirstOrDefault(m => m.Name.Contains("Add") && !m.IsGenericMethodDefinition && m.GetParameters().Length == 2);
+        void AddToMapper(object nid, object obj)
+        {
+            if (mapperAdd == null) return;
+            var ps = mapperAdd.GetParameters();
+            if (ps[0].ParameterType == netIdType) mapperAdd.Invoke(cliNetMapper, new[] { nid, obj });
+            else mapperAdd.Invoke(cliNetMapper, new[] { obj, nid });
+        }
+        var mapperTryGet = mapperType.GetMethod("TryGetObject", anyInst, null, new[] { netIdType }, null)!;
+
+        // Helper to build a DestroyOperationData<TestObsObj>
+        object MakeDestroyMsg(uint idVal, ulong batch)
+        {
+            object msg = RuntimeHelpers.GetUninitializedObject(destroyMsgGeneric);
+            Array arr = Array.CreateInstance(netIdType, 1);
+            arr.SetValue(MakeNetId(idVal), 0);
+            destroyMsgGeneric.GetField("<ObjectsToDestroy>k__BackingField", anyInst)?.SetValue(msg, arr);
+            destroyMsgGeneric.GetField("<BatchNumber>k__BackingField", anyInst)?.SetValue(msg, batch);
+            return msg;
+        }
+
+        if (Keen.VRage.Library.Diagnostics.Log.Default == null)
+        {
+            var logType = typeof(Keen.VRage.Library.Diagnostics.Log);
+            var logInst = Activator.CreateInstance(
+                logType,
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                new object[] { "verify_mod.log", new MemoryStream(), false, false, false },
+                null);
+            (logType.GetField("<Default>k__BackingField", BindingFlags.NonPublic | BindingFlags.Static)
+                ?? logType.GetField("_default", BindingFlags.NonPublic | BindingFlags.Static))?.SetValue(null, logInst);
+            logType.GetProperty("Default", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)?.SetValue(null, logInst);
+        }
+
+        // Case A: Sync failure -> NO ACK
+        ackList?.Clear();
+        var obsSyncFail = new TestObsObj();
+        object nid1 = MakeNetId(1001u);
+        AddToMapper(nid1, obsSyncFail);
+        handlerCtl.Mode = MockDestroyHandlerProxy.RunMode.SyncThrow;
+        closedProcDest.Invoke(oopCli, new[] { MakeDestroyMsg(1001u, 101UL) });
+        if (ackList != null && ackList.Count != 0)
+        {
+            Console.WriteLine($"FAIL: ProcessReplicationDestruction emitted ACK on sync throw (count={ackList.Count}).");
+            return 31;
+        }
+
+        // Case B: Async failure after await -> NO ACK
+        ackList?.Clear();
+        var obsAsyncFail = new TestObsObj();
+        object nid2 = MakeNetId(1002u);
+        AddToMapper(nid2, obsAsyncFail);
+        handlerCtl.Mode = MockDestroyHandlerProxy.RunMode.AsyncFault;
+        closedProcDest.Invoke(oopCli, new[] { MakeDestroyMsg(1002u, 102UL) });
+        Thread.Sleep(40);
+        if (ackList != null && ackList.Count != 0)
+        {
+            Console.WriteLine($"FAIL: ProcessReplicationDestruction emitted ACK on async fault (count={ackList.Count}).");
+            return 31;
+        }
+
+        // Case C: Success -> mapper entry removed + DestroyObjectsAsync called
+        var obsOk = new TestObsObj();
+        object nid3 = MakeNetId(1003u);
+        AddToMapper(nid3, obsOk);
+        handlerCtl.Mode = MockDestroyHandlerProxy.RunMode.Success;
+        handlerCtl.Calls = 0;
+        closedProcDest.Invoke(oopCli, new[] { MakeDestroyMsg(1003u, 103UL) });
+        if (handlersDictField != null && (handlerCtl.Calls != 1 || mapperTryGet.Invoke(cliNetMapper, new[] { nid3 }) != null))
+        {
+            Console.WriteLine($"FAIL: ProcessReplicationDestruction success path Calls={handlerCtl.Calls}, stillMapped={mapperTryGet.Invoke(cliNetMapper, new[] { nid3 }) != null}");
+            return 31;
+        }
+
+        // Case D: Idempotent already-removed missing pairing -> skipped cleanly without throwing
+        closedProcDest.Invoke(oopCli, new[] { MakeDestroyMsg(1004u, 104UL) });
+        Console.WriteLine("ProcessReplicationDestruction real handler/mapper/no-ACK on sync+async failure: OK");
 
         // 7. CoopDetour status tracking & PatchedAddresses non-poisoning on VirtualProtect failure
         IntPtr badAddr = new IntPtr(0x1000);
@@ -562,7 +699,105 @@ static class Program
         if (okUpdate.State != UpdateCheckState.UpdateAvailable) return 44;
         Console.WriteLine("CoopUpdater offline/UpToDate, asset match & mandatory SHA256: OK");
 
+        // 12. 30s Hello-Timeout -> synchronous session disposal -> Poll / Destroy / SteamPeerToPeerSession.CloseConnection safety
+        Type gcnType = se2Asm.GetType("Keen.Game2.OutOfProcess.GameClientNetworkingComponent", true)!;
+        var gcnPollStatus = statusRecs.FirstOrDefault(r => r.Label == "GameClientNetworkingComponent.Poll");
+        var gcnDestroyStatus = statusRecs.FirstOrDefault(r => r.Label == "GameClientNetworkingComponent.Destroy");
+        var steamCloseStatus = statusRecs.FirstOrDefault(r => r.Label == "SteamPeerToPeerSession.CloseConnection");
+        if (gcnPollStatus.Status != CoopPatchStatus.Applied || gcnDestroyStatus.Status != CoopPatchStatus.Applied)
+        {
+            Console.WriteLine($"FAIL: GameClientNetworkingComponent patches not applied (Poll={gcnPollStatus.Status}, Destroy={gcnDestroyStatus.Status}).");
+            return 45;
+        }
+        object gcn = RuntimeHelpers.GetUninitializedObject(gcnType);
+        var mockSession = new DisposableHandshakeMockSession();
+        var serverUser = new GameServiceUser(Guid.NewGuid());
+        var readyTcs = Keen.VRage.Library.Threading.TaskCompletionSource.Create("verify_handshake_timeout");
+        gcnType.GetField("_comms", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(gcn, mockSession);
+        gcnType.GetField("_server", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(gcn, serverUser);
+        gcnType.GetField("_readyForSnapshotRequest", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(gcn, readyTcs);
+        gcnType.GetField("_handshakeStartTick", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(gcn, Environment.TickCount64 - 60_000L);
+
+        // Simulate PullDataFromServerAsync failing synchronously on FaultPendingHandshake and disposing the comms session immediately
+        readyTcs.Task.GetAwaiter().OnCompleted(() => mockSession.Dispose());
+
+        CoopStabilityPatches.DetourGameClientPoll(gcn);
+        // Must have closed connection ONCE while live, ZERO times after disposal, and cleared _comms
+        if (mockSession.CloseCount != 1 || mockSession.CloseAfterDisposeCount != 0 || !mockSession.IsDisposed ||
+            gcnType.GetField("_comms", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(gcn) != null)
+        {
+            Console.WriteLine($"FAIL: Handshake timeout disposal race: CloseCount={mockSession.CloseCount}, CloseAfterDispose={mockSession.CloseAfterDisposeCount}, IsDisposed={mockSession.IsDisposed}");
+            return 46;
+        }
+        // Subsequent Poll & Destroy must remain idempotent and never touch disposed session
+        CoopStabilityPatches.DetourGameClientPoll(gcn);
+        CoopStabilityPatches.DetourGameClientDestroy(gcn);
+        if (mockSession.CloseCount != 1 || mockSession.CloseAfterDisposeCount != 0)
+        {
+            Console.WriteLine($"FAIL: Late Poll/Destroy touched disposed session (CloseCount={mockSession.CloseCount}).");
+            return 47;
+        }
+        if (steamCloseStatus.Status == CoopPatchStatus.Applied)
+        {
+            Assembly steamAsm = AppDomain.CurrentDomain.GetAssemblies().First(a => string.Equals(a.GetName().Name, "VRage.Steam", StringComparison.OrdinalIgnoreCase));
+            Type p2pType = steamAsm.GetType("Keen.VRage.Steam.Networking.SteamPeerToPeerSession")!;
+            object disposedP2P = RuntimeHelpers.GetUninitializedObject(p2pType);
+            p2pType.GetField("_isDisposed", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(disposedP2P, true);
+            p2pType.GetMethod("CloseConnection", BindingFlags.Public | BindingFlags.Instance)!.Invoke(disposedP2P, new object[] { serverUser });
+        }
+        Console.WriteLine("GameClientNetworkingComponent 30s hello-timeout, sync disposal & Steam CloseConnection idempotence: OK");
+
         return 0;
+    }
+
+    private sealed class TestObsObj { }
+
+    public class MockDestroyHandlerProxy : DispatchProxy
+    {
+        public enum RunMode { Success, SyncThrow, AsyncFault }
+        public RunMode Mode { get; set; }
+        public int Calls { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "DestroyObjectsAsync")
+            {
+                Calls++;
+                if (Mode == RunMode.SyncThrow)
+                    throw new InvalidOperationException("Simulated sync DestroyObjectsAsync failure");
+                if (Mode == RunMode.AsyncFault)
+                {
+                    var tcs = Keen.VRage.Library.Threading.TaskCompletionSource.Create("verify_async_fault");
+                    System.Threading.Tasks.Task.Run(async () =>
+                    {
+                        await System.Threading.Tasks.Task.Delay(10);
+                        tcs.SetException(new InvalidOperationException("Simulated async DestroyObjectsAsync fault"));
+                    });
+                    return tcs.Task;
+                }
+                return default(Keen.VRage.Library.Threading.Task);
+            }
+            return targetMethod?.ReturnType.IsValueType == true ? Activator.CreateInstance(targetMethod.ReturnType) : null;
+        }
+    }
+
+    private sealed class DisposableHandshakeMockSession : IPeerToPeerSession
+    {
+        public bool IsDisposed { get; private set; }
+        public int CloseCount { get; private set; }
+        public int CloseAfterDisposeCount { get; private set; }
+        public event Action<GameServiceUser>? ConnectionRequested { add { } remove { } }
+        public event Action<GameServiceUser, ConnectionFailureReason>? PeerConnectionFailed { add { } remove { } }
+        public bool SendMessage(GameServiceUser peer, ReadOnlySpan<byte> data, byte channel, MessageReliability reliability) => false;
+        public bool TryReadNextMessage(byte channel, out IPeerToPeerSession.Message message) { message = default; return false; }
+        public void DisposeMessage(nint messagePtr) { }
+        public bool AcceptConnection(GameServiceUser peer) => false;
+        public void CloseConnection(GameServiceUser peer)
+        {
+            CloseCount++;
+            if (IsDisposed) CloseAfterDisposeCount++;
+        }
+        public void Dispose() => IsDisposed = true;
     }
 
     private sealed class WrappedIdentityMock

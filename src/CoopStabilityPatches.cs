@@ -100,13 +100,13 @@ public static class CoopStabilityPatches
     private static bool _toolbarAndTransportPatchesInstalled;
     private static bool _floraDataTypesReserved;
     private static bool _reconnectPatchesInstalled;
+    private static bool _steamClosePatched;
+    private static bool _gcnPatchesInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
-    private static bool _logFilterInstalled;
     private static long _sessionGeneration = 1;
 
     private static long _crashShieldCaughtCount;
-    private static long _lastShieldLogTicks;
 
     // RuntimeTypeModel.InternTypeName caches
     private static Func<RuntimeTypeModel, Type, (bool Found, NameIndex Index)>? _rtmTryGetNameIndexFunc;
@@ -204,12 +204,26 @@ public static class CoopStabilityPatches
     private static Type? _reconnectDisconnectDelType;
     private static Type? _reconnectShutdownDelType;
 
-    // PlanetFloraSectorPhysicsComponent init crash-prevention caches
+    // PlanetFloraSectorPhysicsComponent & RigidBodyComponent init/physics-invariant caches
     private static Action<object, object>? _floraBaseRigidBodyInitAction;
     private static FieldInfo? _floraConfigField;
     private static FieldInfo? _floraColliderField;
     private static FieldInfo? _floraMaxSubCollidersField;
     private static FieldInfo? _floraPhysicsField;
+    private static FieldInfo? _rbColliderField;
+    private static Action<object>? _rbBaseDestroyAction;
+
+    // GameClientNetworkingComponent 30s-hello-timeout & disposal safety caches
+    private static FieldInfo? _gcnCommsField;
+    private static FieldInfo? _gcnServerField;
+    private static FieldInfo? _gcnReadyTcsField;
+    private static FieldInfo? _gcnSnapshotReqField;
+    private static FieldInfo? _gcnHandshakeStartField;
+    private static FieldInfo? _gcnHandshakeTimeoutField;
+    private static Action<object, Exception>? _gcnFaultHandshakeAction;
+    private static MethodInfo? _gcnHandleMessageMethod;
+    private static MethodInfo? _gcnOnConnReqMethod;
+    private static MethodInfo? _gcnOnPeerFailMethod;
 
     // OutOfProcessPeerTransport pairing-spam suppression & unreplicated-signal pre-filter caches
     private delegate object? GetBindInstanceDelegate(IntPtr bindPtr);
@@ -316,11 +330,6 @@ public static class CoopStabilityPatches
     private static FieldInfo? _inProcClientBufferedDispatcherField;
     private static FieldInfo? _bufferedDispatcherMapField;
 
-    // Cached reflection handles for LogDiagnosticWatcher
-    private static FieldInfo? _diagLogWatcherField;
-    private static FieldInfo? _watcherFirstReportedField;
-    private static FieldInfo? _reportedMsgTextField;
-
     [ThreadStatic]
     private static HashSet<Entity>? _subtreeVisited;
 
@@ -329,10 +338,8 @@ public static class CoopStabilityPatches
         _config = config;
         _log = log;
 
-        if (!_floraDataTypesReserved)
-        {
-            TryPreReserveFloraPhysicsDataTypes();
-        }
+        // Do NOT call TryPreReserveFloraPhysicsDataTypes() here: calling RuntimeComponentInfo.For / RuntimeDataInfo.Of
+        // before ProjectManager & Render12 finish loading shifts TypeId<T> / DataInfoIndexer and breaks Render12 Scene queries.
         TryInstallLogWatcherFilter();
         TryRegisterNonSerializedReplicationTypes();
         InstallMultiplayerDetours();
@@ -341,14 +348,15 @@ public static class CoopStabilityPatches
 
     public static void OnMetadataReady()
     {
-        if (!_floraDataTypesReserved)
-        {
-            TryPreReserveFloraPhysicsDataTypes();
-        }
         TryInstallLogWatcherFilter();
         TryRegisterNonSerializedReplicationTypes();
         InstallMultiplayerDetours();
         InstallGameplayAndRejoinDetours();
+    }
+
+    public static bool EnsureFloraPhysicsDataTypesReserved()
+    {
+        return TryPreReserveFloraPhysicsDataTypes();
     }
 
     public static void TryRegisterNonSerializedReplicationTypes()
@@ -553,7 +561,6 @@ public static class CoopStabilityPatches
     public static void TryInstallLogWatcherFilter()
     {
         // Diagnostic suppression is disabled by default so real serialization, pairing, and transport errors remain visible.
-        _logFilterInstalled = true;
     }
 
     public static void ScrubBenignDiagnosticReportOnExit()
@@ -1393,6 +1400,76 @@ public static class CoopStabilityPatches
                             }
                         }
                     }
+
+                    if (!_steamClosePatched)
+                    {
+                        MethodInfo? closeMethod = p2pType.GetMethod("CloseConnection", BindingFlags.Public | BindingFlags.Instance);
+                        MethodInfo? closeRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourSteamCloseConnection), BindingFlags.NonPublic | BindingFlags.Static);
+                        if (closeMethod != null && closeRepl != null)
+                        {
+                            try { RuntimeHelpers.PrepareMethod(closeMethod.MethodHandle); } catch { }
+                            if (CoopDetour.PatchMethod(closeMethod, closeRepl, "SteamPeerToPeerSession.CloseConnection", _log))
+                            {
+                                _steamClosePatched = true;
+                                RuntimePatchesApplied++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 1b. GameClientNetworkingComponent Poll / Destroy (30s hello-timeout disposal race)
+            if (!_gcnPatchesInstalled && _config.EnableCrashShield)
+            {
+                const BindingFlags gcnAny = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                Type gcnType = typeof(Keen.Game2.OutOfProcess.GameClientNetworkingComponent);
+                _gcnCommsField = gcnType.GetField("_comms", gcnAny);
+                _gcnServerField = gcnType.GetField("_server", gcnAny);
+                _gcnReadyTcsField = gcnType.GetField("_readyForSnapshotRequest", gcnAny);
+                _gcnSnapshotReqField = gcnType.GetField("_snapshotRequest", gcnAny);
+                _gcnHandshakeStartField = gcnType.GetField("_handshakeStartTick", gcnAny);
+                _gcnHandshakeTimeoutField = gcnType.GetField("_handshakeTimeout", BindingFlags.NonPublic | BindingFlags.Static);
+                _gcnHandleMessageMethod = gcnType.GetMethod("HandleMessage", gcnAny);
+                _gcnOnConnReqMethod = gcnType.GetMethod("OnConnectionRequested", gcnAny);
+                _gcnOnPeerFailMethod = gcnType.GetMethod("OnPeerConnectionFailed", gcnAny);
+
+                MethodInfo? faultMethod = gcnType.GetMethod("FaultPendingHandshake", gcnAny);
+                if (faultMethod != null)
+                {
+                    var dmFault = new DynamicMethod(
+                        "SE2Coop_GcnFaultPendingHandshake",
+                        typeof(void),
+                        new[] { typeof(object), typeof(Exception) },
+                        gcnType.Module,
+                        skipVisibility: true);
+                    ILGenerator ilF = dmFault.GetILGenerator();
+                    ilF.Emit(OpCodes.Ldarg_0);
+                    ilF.Emit(OpCodes.Castclass, gcnType);
+                    ilF.Emit(OpCodes.Ldarg_1);
+                    ilF.Emit(OpCodes.Call, faultMethod);
+                    ilF.Emit(OpCodes.Ret);
+                    _gcnFaultHandshakeAction = (Action<object, Exception>)dmFault.CreateDelegate(typeof(Action<object, Exception>));
+                }
+
+                MethodInfo? pollMethod = gcnType.GetMethod("Poll", gcnAny);
+                MethodInfo? pollRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourGameClientPoll), BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo? pollStub = gcnType.GetMethod("Poll_InvocationStub", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo? pollStubRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourGameClientPollInvocationStub), BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo? destroyMethod = gcnType.GetMethod("Destroy", gcnAny | BindingFlags.DeclaredOnly);
+                MethodInfo? destroyRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourGameClientDestroy), BindingFlags.NonPublic | BindingFlags.Static);
+
+                bool pollOk = pollMethod != null && pollRepl != null && CoopDetour.PatchMethod(pollMethod, pollRepl, "GameClientNetworkingComponent.Poll", _log);
+                if (pollOk) RuntimePatchesApplied++;
+
+                bool stubOk = pollStub != null && pollStubRepl != null && CoopDetour.PatchMethod(pollStub, pollStubRepl, "GameClientNetworkingComponent.Poll_InvocationStub", _log);
+                if (stubOk) RuntimePatchesApplied++;
+
+                bool destroyOk = destroyMethod != null && destroyRepl != null && CoopDetour.PatchMethod(destroyMethod, destroyRepl, "GameClientNetworkingComponent.Destroy", _log);
+                if (destroyOk) RuntimePatchesApplied++;
+
+                if (pollOk && stubOk && destroyOk)
+                {
+                    _gcnPatchesInstalled = true;
                 }
             }
 
@@ -1562,8 +1639,6 @@ public static class CoopStabilityPatches
             // so replicated PlanetFloraSector_ServerComposition entities never crash with DEntityContext.Set<T> NRE on clients.
             if (!_floraPhysicsPatchInstalled && _config.EnableCrashShield)
             {
-                TryPreReserveFloraPhysicsDataTypes();
-
                 const BindingFlags pInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
                 Type floraPhysType = typeof(PlanetFloraSectorPhysicsComponent);
                 Type rbType = typeof(RigidBodyComponent);
@@ -1571,11 +1646,31 @@ public static class CoopStabilityPatches
                 _floraColliderField = floraPhysType.GetField("_floraCollider", pInst);
                 _floraMaxSubCollidersField = floraPhysType.GetField("_maxSubColliders", pInst);
                 _floraPhysicsField = rbType.GetField("_physics", pInst);
+                _rbColliderField = rbType.GetField("_collider", pInst);
+                _rbInitializedField = rbType.GetField("_initialized", pInst);
 
                 MethodInfo? rbInitMethod = rbType.GetMethod("Init", pInst, null, new[] { typeof(RigidBodyComponentObjectBuilder) }, null);
+                MethodInfo? rbDestroyMethod = rbType.GetMethod("Destroy", pInst | BindingFlags.DeclaredOnly);
                 MethodInfo? floraInitMethod = floraPhysType.GetMethod("Init", pInst, null, new[] { typeof(PlanetFloraSectorPhysicsComponentObjectBuilder) }, null);
                 MethodInfo? floraInitRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourPlanetFloraSectorPhysicsInit), BindingFlags.NonPublic | BindingFlags.Static);
 
+                if (rbDestroyMethod != null)
+                {
+                    var dmRbDestroy = new DynamicMethod(
+                        "SE2Coop_CallBaseRigidBodyDestroy",
+                        typeof(void),
+                        new[] { typeof(object) },
+                        rbType.Module,
+                        skipVisibility: true);
+                    ILGenerator ilD = dmRbDestroy.GetILGenerator();
+                    ilD.Emit(OpCodes.Ldarg_0);
+                    ilD.Emit(OpCodes.Castclass, rbType);
+                    ilD.Emit(OpCodes.Call, rbDestroyMethod);
+                    ilD.Emit(OpCodes.Ret);
+                    _rbBaseDestroyAction = (Action<object>)dmRbDestroy.CreateDelegate(typeof(Action<object>));
+                }
+
+                bool floraInitPatched = false;
                 if (rbInitMethod != null && floraInitMethod != null && floraInitRepl != null)
                 {
                     var dmRb = new DynamicMethod(
@@ -1596,10 +1691,14 @@ public static class CoopStabilityPatches
                     if (CoopDetour.PatchMethod(floraInitMethod, floraInitRepl, "PlanetFloraSectorPhysicsComponent.Init", _log))
                     {
                         RuntimePatchesApplied++;
+                        floraInitPatched = true;
                     }
                 }
 
-                _floraPhysicsPatchInstalled = true;
+                if (floraInitPatched)
+                {
+                    _floraPhysicsPatchInstalled = true;
+                }
             }
 
             if (!_floraSyncPatchInstalled && _config.EnableCrashShield)
@@ -1695,6 +1794,215 @@ public static class CoopStabilityPatches
     }
 
     // -------------------- STEAM P2P & SERVER REJOIN DETOURS --------------------
+
+    private static void DetourSteamCloseConnection(object self, GameServiceUser user)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            if (_steamP2PIsDisposedField?.GetValue(self) is true)
+                return;
+
+            if (_steamTryGetIdFunc == null)
+                return;
+
+            var (ok, identity) = _steamTryGetIdFunc(self, user);
+            if (!ok)
+                return;
+
+            if (_steamP2PPeersField?.GetValue(self) is HashSet<GameServiceUser> peers)
+            {
+                peers.Remove(user);
+            }
+
+            bool isServer = _steamP2PIsServerField?.GetValue(self) is true;
+            if (isServer)
+            {
+                SteamGameServerNetworkingMessages.CloseSessionWithUser(ref identity);
+            }
+            else
+            {
+                SteamNetworkingMessages.CloseSessionWithUser(ref identity);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("SteamPeerToPeerSession.CloseConnection", ex);
+        }
+    }
+
+    internal static bool IsCommsDisposed(IPeerToPeerSession? comms)
+    {
+        if (comms == null)
+            return true;
+
+        object? current = comms;
+        for (int depth = 0; depth < 5 && current != null; depth++)
+        {
+            if (_steamP2PIsDisposedField != null && _steamP2PIsDisposedField.DeclaringType != null &&
+                _steamP2PIsDisposedField.DeclaringType.IsInstanceOfType(current))
+            {
+                return _steamP2PIsDisposedField.GetValue(current) is true;
+            }
+
+            FieldInfo? implField = current.GetType().GetField("_impl", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (implField == null)
+                break;
+            current = implField.GetValue(current);
+        }
+
+        return false;
+    }
+
+    private static unsafe void DetourGameClientPollInvocationStub(byte** dataPointers, int loops, Scene scene, object jobContext)
+    {
+        if (dataPointers == null || loops <= 0 || _getOopCompBindInstance == null)
+            return;
+
+        int* strides = (int*)dataPointers[-1];
+        while (true)
+        {
+            object? comp = _getOopCompBindInstance((IntPtr)dataPointers[1]);
+            if (comp != null)
+            {
+                DetourGameClientPoll(comp);
+            }
+            if (--loops == 0)
+                break;
+
+            *dataPointers += *strides;
+            dataPointers[1] += strides[1];
+        }
+    }
+
+    internal static void DetourGameClientPoll(object self)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            IPeerToPeerSession? comms = _gcnCommsField?.GetValue(self) as IPeerToPeerSession;
+            if (comms == null || IsCommsDisposed(comms))
+            {
+                _gcnCommsField?.SetValue(self, null);
+                return;
+            }
+
+            GameServiceUser server = _gcnServerField?.GetValue(self) is GameServiceUser s ? s : GameServiceUser.Invalid;
+            while (!IsCommsDisposed(comms) && comms.TryReadNextMessage(0, out IPeerToPeerSession.Message message))
+            {
+                using (message)
+                {
+                    if (message.RemotePeer == server && _gcnHandleMessageMethod != null)
+                    {
+                        _gcnHandleMessageMethod.Invoke(self, new object[] { message });
+                    }
+                }
+
+                // Re-read _comms in case HandleMessage or its continuations disposed/cleared the session.
+                comms = _gcnCommsField?.GetValue(self) as IPeerToPeerSession;
+                if (comms == null || IsCommsDisposed(comms))
+                {
+                    _gcnCommsField?.SetValue(self, null);
+                    return;
+                }
+            }
+
+            long startTick = _gcnHandshakeStartField?.GetValue(self) is long t ? t : 0;
+            TimeSpan timeout = _gcnHandshakeTimeoutField?.GetValue(null) is TimeSpan ts ? ts : TimeSpan.FromSeconds(30);
+
+            if (_gcnReadyTcsField?.GetValue(self) is Keen.VRage.Library.Threading.TaskCompletionSource readyTcs &&
+                !readyTcs.Task.IsCompleted &&
+                (double)(Environment.TickCount64 - startTick) > timeout.TotalMilliseconds)
+            {
+                _log($"[HandshakeShield] GameClientNetworkingComponent hello timed out after {timeout}; closing live session before FaultPendingHandshake.");
+                // Close connection BEFORE FaultPendingHandshake because FaultPendingHandshake's continuations
+                // synchronously tear down the client session and dispose _comms (which previously triggered _isDisposed Assert).
+                IPeerToPeerSession? liveComms = _gcnCommsField?.GetValue(self) as IPeerToPeerSession;
+                _gcnCommsField?.SetValue(self, null);
+                if (liveComms != null && !IsCommsDisposed(liveComms) && server != GameServiceUser.Invalid)
+                {
+                    try
+                    {
+                        liveComms.CloseConnection(server);
+                    }
+                    catch (Exception closeEx)
+                    {
+                        RecordShieldCatch("GameClientNetworkingComponent.Poll.CloseConnection", closeEx);
+                    }
+                }
+
+                _gcnFaultHandshakeAction?.Invoke(self, new TimeoutException("Timed out waiting for server hello"));
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("GameClientNetworkingComponent.Poll", ex);
+        }
+    }
+
+    internal static void DetourGameClientDestroy(object self)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            IPeerToPeerSession? comms = _gcnCommsField?.GetValue(self) as IPeerToPeerSession;
+            _gcnCommsField?.SetValue(self, null);
+            GameServiceUser server = _gcnServerField?.GetValue(self) is GameServiceUser s ? s : GameServiceUser.Invalid;
+
+            if (comms != null)
+            {
+                try
+                {
+                    if (_gcnOnConnReqMethod != null)
+                    {
+                        Action<GameServiceUser> d = (Action<GameServiceUser>)Delegate.CreateDelegate(typeof(Action<GameServiceUser>), self, _gcnOnConnReqMethod);
+                        comms.ConnectionRequested -= d;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (_gcnOnPeerFailMethod != null)
+                    {
+                        Action<GameServiceUser, ConnectionFailureReason> d = (Action<GameServiceUser, ConnectionFailureReason>)Delegate.CreateDelegate(typeof(Action<GameServiceUser, ConnectionFailureReason>), self, _gcnOnPeerFailMethod);
+                        comms.PeerConnectionFailed -= d;
+                    }
+                }
+                catch { }
+
+                if (!IsCommsDisposed(comms) && server != GameServiceUser.Invalid)
+                {
+                    try
+                    {
+                        comms.CloseConnection(server);
+                    }
+                    catch (Exception closeEx)
+                    {
+                        RecordShieldCatch("GameClientNetworkingComponent.Destroy.CloseConnection", closeEx);
+                    }
+                }
+            }
+
+            _gcnFaultHandshakeAction?.Invoke(self, new ObjectDisposedException("GameClientNetworkingComponent"));
+
+            if (_gcnSnapshotReqField?.GetValue(self) is IDisposable snapDisp)
+            {
+                snapDisp.Dispose();
+                _gcnSnapshotReqField.SetValue(self, null);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("GameClientNetworkingComponent.Destroy", ex);
+        }
+    }
 
     private static unsafe bool DetourSteamSendMessage(object self, GameServiceUser user, ReadOnlySpan<byte> data, byte channel, MessageReliability reliability)
     {
@@ -3666,7 +3974,19 @@ public static class CoopStabilityPatches
                 if (!list.Contains(minVelId)) list.Add(minVelId);
 
                 FieldInfo? f = typeof(RuntimeComponentInfo).GetField("_reservedTypeIds", BindingFlags.NonPublic | BindingFlags.Instance);
-                f?.SetValue(rci, list.ToArray());
+                if (f == null)
+                {
+                    _log("[FloraFix] RuntimeComponentInfo._reservedTypeIds field not found; reservation failed.");
+                    return false;
+                }
+
+                f.SetValue(rci, list.ToArray());
+                int[] verify = rci.ReservedTypeIds;
+                if (Array.IndexOf(verify, asymId) < 0 || Array.IndexOf(verify, minVelId) < 0)
+                {
+                    _log("[FloraFix] ReservedTypeIds verification readback failed.");
+                    return false;
+                }
             }
 
             _floraDataTypesReserved = true;
@@ -3685,67 +4005,96 @@ public static class CoopStabilityPatches
         }
     }
 
+    private static void CleanupPartiallyInitializedFloraPhysics(PlanetFloraSectorPhysicsComponent self)
+    {
+        try
+        {
+            if (_floraColliderField?.GetValue(self) is ICompoundCollider col)
+            {
+                try { col.Dispose(); } catch { }
+                _floraColliderField.SetValue(self, null);
+            }
+
+            _rbColliderField?.SetValue(self, null);
+
+            if (_rbInitializedField?.GetValue(self) is true)
+            {
+                try
+                {
+                    _rbBaseDestroyAction?.Invoke(self);
+                }
+                catch { }
+                _rbInitializedField.SetValue(self, false);
+            }
+        }
+        catch
+        {
+        }
+    }
+
     private static void DetourPlanetFloraSectorPhysicsInit(object selfObj, object obObj)
     {
         if (selfObj is not PlanetFloraSectorPhysicsComponent self || obObj is not PlanetFloraSectorPhysicsComponentObjectBuilder ob)
             return;
 
-        int maxSubColliders = ob.MaxSubColliders == 0 ? 20000 : ob.MaxSubColliders;
-        _floraMaxSubCollidersField?.SetValue(self, maxSubColliders);
-
-        if (_floraPhysicsField?.GetValue(self) is IPhysics physics)
-        {
-            ICompoundCollider? collider = physics.AllocateCollider<DynamicCompoundColliderArgs>(new DynamicCompoundColliderArgs(maxSubColliders)) as ICompoundCollider;
-            if (collider == null)
-            {
-                throw new InvalidOperationException("Could not allocate dynamic compound collider for PlanetFloraSectorPhysicsComponent.");
-            }
-            _floraColliderField?.SetValue(self, collider);
-        }
-
+        // Validate Entity/Scene/DEntity BEFORE allocating any native collider so invalid contexts never leak colliders
+        // or leave a partially-initialized Flora entity pretending Init succeeded.
         if (self.Entity == null)
         {
             RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init (null Entity)", null);
-            return;
+            throw new InvalidOperationException("PlanetFloraSectorPhysicsComponent.Init called with null Entity.");
         }
 
         DEntityContext ctx = self.Entity.Data;
         if (ctx.Scene == null || ctx.Entity == DEntity.Empty)
         {
             RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init (null DEntityContext.Scene)", null);
-            return;
+            throw new InvalidOperationException("PlanetFloraSectorPhysicsComponent.Init called with invalid DEntityContext.Scene.");
         }
 
-        _floraBaseRigidBodyInitAction?.Invoke(self, ob);
-
-        if (_floraConfigField?.GetValue(self) is not FloraConfiguration floraCfg)
-            return;
-
-        if (floraCfg.AsymmetricDestructionDefinition != null)
+        if (!_floraDataTypesReserved)
         {
-            try
+            TryPreReserveFloraPhysicsDataTypes();
+        }
+
+        int maxSubColliders = ob.MaxSubColliders == 0 ? 20000 : ob.MaxSubColliders;
+        _floraMaxSubCollidersField?.SetValue(self, maxSubColliders);
+
+        try
+        {
+            if (_floraPhysicsField?.GetValue(self) is IPhysics physics)
+            {
+                ICompoundCollider? collider = physics.AllocateCollider<DynamicCompoundColliderArgs>(new DynamicCompoundColliderArgs(maxSubColliders)) as ICompoundCollider;
+                if (collider == null)
+                {
+                    throw new InvalidOperationException("Could not allocate dynamic compound collider for PlanetFloraSectorPhysicsComponent.");
+                }
+                _floraColliderField?.SetValue(self, collider);
+            }
+
+            _floraBaseRigidBodyInitAction?.Invoke(self, ob);
+
+            if (_floraConfigField?.GetValue(self) is not FloraConfiguration floraCfg)
+                return;
+
+            if (floraCfg.AsymmetricDestructionDefinition != null)
             {
                 ctx.Set(AsymmetricDestructionData.FromDefinition(floraCfg.AsymmetricDestructionDefinition));
             }
-            catch (NullReferenceException ex)
-            {
-                RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init(AsymmetricDestructionData)", ex);
-            }
-        }
 
-        if (floraCfg.DefaultSafeSpeedOverride.HasValue)
-        {
-            try
+            if (floraCfg.DefaultSafeSpeedOverride.HasValue)
             {
                 ctx.Set(new BreakableBodyMinVelocityOverride
                 {
                     Velocity = floraCfg.DefaultSafeSpeedOverride.Value
                 });
             }
-            catch (NullReferenceException ex)
-            {
-                RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init(BreakableBodyMinVelocityOverride)", ex);
-            }
+        }
+        catch (Exception ex)
+        {
+            CleanupPartiallyInitializedFloraPhysics(self);
+            RecordShieldCatch("PlanetFloraSectorPhysicsComponent.Init", ex);
+            throw;
         }
     }
 

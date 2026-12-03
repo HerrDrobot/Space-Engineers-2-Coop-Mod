@@ -14,6 +14,7 @@ using Keen.VRage.Core.Project;
 using Keen.VRage.DCS.Components;
 using Keen.VRage.Library.Diagnostics;
 using Keen.VRage.UI.EngineComponents;
+using Keen.VRage.UI.Screens;
 
 namespace SE2CoopMod;
 
@@ -134,6 +135,7 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 				{
 					_uiEngine = uiEngine;
 					_uiEngine.ScreenManager.OnScreenOpened += _uiOverlay.OnScreenOpened;
+					_uiEngine.ScreenManager.OnScreenOpened += OnAnyScreenOpenedReserveLateMetadata;
 					WriteLog("Subscribed to UIEngineComponent.ScreenManager.OnScreenOpened.");
 					break;
 				}
@@ -146,6 +148,21 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 		catch (Exception value)
 		{
 			WriteLog($"Error in OnEngineAllocated: {value}");
+		}
+	}
+
+	private void OnAnyScreenOpenedReserveLateMetadata(ScreenView _)
+	{
+		try
+		{
+			CoopStabilityPatches.EnsureFloraPhysicsDataTypesReserved();
+			if (_uiEngine != null)
+			{
+				_uiEngine.ScreenManager.OnScreenOpened -= OnAnyScreenOpenedReserveLateMetadata;
+			}
+		}
+		catch
+		{
 		}
 	}
 
@@ -166,6 +183,7 @@ public sealed class CoopModPlugin : IPlugin, IDisposable
 			if (_uiEngine != null)
 			{
 				_uiEngine.ScreenManager.OnScreenOpened -= _uiOverlay.OnScreenOpened;
+				_uiEngine.ScreenManager.OnScreenOpened -= OnAnyScreenOpenedReserveLateMetadata;
 				_uiEngine = null;
 			}
 			_bridge.SweepActiveSessions();
