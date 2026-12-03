@@ -1047,6 +1047,11 @@ internal static class CoopClientOreSync
             {
                 if (state.SectorStorage == null)
                 {
+                    if (_envSpawnerImplType == null || _sectorStorageCtor == null || _storageOreConfigProp == null ||
+                        _shapeRadiusProp == null || _storageSurfaceField == null || _helpersGetSectorSizeMethod == null)
+                    {
+                        return 0;
+                    }
                     ImmutableArray<SurfaceBiomeEnvironmentDefinition> surfEnvs = ImmutableArray<SurfaceBiomeEnvironmentDefinition>.Empty;
                     ImmutableArray<UndergroundBiomeEnvironmentDefinition> underEnvs = ImmutableArray<UndergroundBiomeEnvironmentDefinition>.Empty;
 

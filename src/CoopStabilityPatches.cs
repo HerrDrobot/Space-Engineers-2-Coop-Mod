@@ -105,6 +105,7 @@ public static class CoopStabilityPatches
     private static bool _windTurbinePatchInstalled;
     private static bool _transferItemPatchInstalled;
     private static bool _cocUpdatePatchInstalled;
+    private static bool _toolStopHandlingPatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -232,6 +233,11 @@ public static class CoopStabilityPatches
     // ClientObservedCollection.UpdateFromRemote bounds-guard & CrashShield (prevents host/client FirstAssertionException on disconnect/leave)
     private static PropertyInfo? _cocSourceProp;
     private static FieldInfo? _cocReplicatingField;
+
+    // ToolToolbarHandlerComponent.StopHandling deadlock/timeout guard (prevents ToolbarInputHandlerComponent._updatingTool from sticking true on joined clients)
+    private static FieldInfo? _tthCurrentTileField;
+    private static FieldInfo? _tthToolsField;
+    private static FieldInfo? _tthDequipTaskField;
     // GameClientNetworkingComponent 30s-hello-timeout & disposal safety caches
     private static FieldInfo? _gcnCommsField;
     private static FieldInfo? _gcnServerField;
@@ -1941,6 +1947,26 @@ public static class CoopStabilityPatches
                     }
                 }
             }
+
+            // 17. ToolToolbarHandlerComponent.StopHandling deadlock/timeout guard
+            // Prevents _dequipTask from hanging forever on joined clients when OnToolDestroyed never fires, which otherwise locks _updatingTool = true.
+            if (!_toolStopHandlingPatchInstalled && _config.EnableCrashShield)
+            {
+                Type tthType = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolToolbarHandlerComponent);
+                MethodInfo? stopMethod = tthType.GetMethod("StopHandling", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo? stopRepl = typeof(ToolStopHandlingDetourTarget).GetMethod(nameof(ToolStopHandlingDetourTarget.Detour), BindingFlags.Public | BindingFlags.Instance);
+                if (stopMethod != null && stopRepl != null)
+                {
+                    _tthCurrentTileField = tthType.GetField("_currentTile", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _tthToolsField = tthType.GetField("_tools", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _tthDequipTaskField = tthType.GetField("_dequipTask", BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (CoopDetour.PatchMethod(stopMethod, stopRepl, "ToolToolbarHandlerComponent.StopHandling", _log))
+                    {
+                        RuntimePatchesApplied++;
+                        _toolStopHandlingPatchInstalled = true;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2072,6 +2098,95 @@ public static class CoopStabilityPatches
         {
             _cocReplicatingField?.SetValue(self, false);
         }
+    }
+
+    private sealed class ToolStopHandlingDetourTarget
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public Keen.VRage.Library.Threading.Task Detour(bool isToolbarActive, bool immediateActivation)
+        {
+            return DetourToolStopHandlingAsync(this, isToolbarActive, immediateActivation);
+        }
+    }
+
+    private static async Keen.VRage.Library.Threading.Task DetourToolStopHandlingAsync(
+        object self,
+        bool isToolbarActive,
+        bool immediateActivation)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            if (_tthCurrentTileField?.GetValue(self) == null)
+                return;
+
+            _tthCurrentTileField.SetValue(self, null);
+
+            if (_tthToolsField?.GetValue(self) is not Keen.Game2.Simulation.WorldObjects.Characters.ToolsComponent tools)
+                return;
+
+            try
+            {
+                tools.CurrentTool?.Get<Keen.Game2.Client.WorldObjects.Tools.ToolControllableComponent>()?.ReleaseControl();
+            }
+            catch { }
+
+            if (_tthDequipTaskField != null && _tthDequipTaskField.GetValue(self) == null)
+            {
+                var tcs = Keen.VRage.Library.Threading.TaskCompletionSource.Create("SE2CoopMod.ToolStopHandling");
+                _tthDequipTaskField.SetValue(self, tcs);
+            }
+
+            if (!isToolbarActive)
+                return;
+
+            bool dequipPending = false;
+            try
+            {
+                dequipPending = await tools.RequestDequipTool();
+            }
+            catch (Exception ex)
+            {
+                RecordShieldCatch("ToolToolbarHandlerComponent.RequestDequipTool", ex);
+                return;
+            }
+
+            if (dequipPending && Keen.Game2.Simulation.GameFeatureConfig.EquipDelays &&
+                (tools.CurrentTool != null || tools.LocalTool != null))
+            {
+                object? boxedTcs = _tthDequipTaskField?.GetValue(self);
+                if (boxedTcs is Keen.VRage.Library.Threading.TaskCompletionSource tcs)
+                {
+                    // Bounded wait (max 1500 ms) so a missed OnToolDestroyed never locks ToolbarInputHandlerComponent._updatingTool = true forever.
+                    await System.Threading.Tasks.Task.WhenAny(
+                        AwaitVrageTaskAsync(tcs.Task),
+                        System.Threading.Tasks.Task.Delay(1500));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("ToolToolbarHandlerComponent.StopHandling", ex);
+        }
+        finally
+        {
+            try
+            {
+                if (_tthDequipTaskField?.GetValue(self) is Keen.VRage.Library.Threading.TaskCompletionSource tcs)
+                {
+                    tcs.TrySetResult();
+                    _tthDequipTaskField.SetValue(self, null);
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static async System.Threading.Tasks.Task AwaitVrageTaskAsync(Keen.VRage.Library.Threading.Task task)
+    {
+        await task;
     }
 
     private static void DetourWindTurbineUpdateState(object selfObj)

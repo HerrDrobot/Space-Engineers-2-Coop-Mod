@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.4",
-    "tag":  "v2.3.4",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.4.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.4/SE2-Coop4P-Freunde-v2.3.4.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.4",
-    "zipSha256":  "F57CEA91AC6746CEE17564827AA3CAF2950259029923008A96861E2D05687DDB",
-    "dllSha256":  "4EE0B2979DED83BE4FDF77C3447BAF726097E3AA734DAF4AE4E9028682B7BCD7",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.4 (Fix ClientObservedCollection OOB disconnect crash, OOP FIFO/16ms drain, CoopUpdater digest/cache-buster)",
-    "publishedAt":  "2026-12-03T21:16:16Z"
+    "version":  "2.3.5",
+    "tag":  "v2.3.5",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.5.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.5/SE2-Coop4P-Freunde-v2.3.5.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.5",
+    "zipSha256":  "07331034B6FB3F6E5990C6C4AF7272B36464A6CD30B69E25C3C87CA7A7C3A07F",
+    "dllSha256":  "4FA1C600E361E15FF15CAC800D92521D0A3F85802F9B40AC701429C875BAEB5B",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.5 (Fix ToolToolbarHandlerComponent.StopHandling deadlock locking tool selection + OreSync NRE guard)",
+    "publishedAt":  "2026-12-03T21:54:36Z"
 }

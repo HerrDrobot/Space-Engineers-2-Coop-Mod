@@ -123,10 +123,13 @@ static class Program
         CoopStabilityPatches.EnsureFloraPhysicsDataTypesReserved();
         Console.WriteLine($"PatchesApplied={CoopStabilityPatches.RuntimePatchesApplied}");
         if (logs.Any(l => l.Contains("[DETOUR-FAIL]") || l.Contains("[PATCH-ERR]") ||
-                         (l.Contains("[DETOUR-SKIP]") && !l.Contains("SteamPeerToPeerSession.") && !l.Contains("ClientObservedCollection.UpdateFromRemote"))))
+                         (l.Contains("[DETOUR-SKIP]") && !l.Contains("SteamPeerToPeerSession.") && !l.Contains("ClientObservedCollection.UpdateFromRemote") && !l.Contains("ToolToolbarHandlerComponent.StopHandling"))))
             return 1;
         if (logs.Any(l => l.Contains("[DETOUR-SKIP] ClientObservedCollection.UpdateFromRemote")) &&
             !logs.Any(l => l.Contains("[DETOUR-OK] ClientObservedCollection.UpdateFromRemote")))
+            return 1;
+        if (logs.Any(l => l.Contains("[DETOUR-SKIP] ToolToolbarHandlerComponent.StopHandling")) &&
+            !logs.Any(l => l.Contains("[DETOUR-OK] ToolToolbarHandlerComponent.StopHandling")))
             return 1;
 
         bool aInt = (bool)canSer.Invoke(null, new object[] { typeof(int) })!;
@@ -874,6 +877,15 @@ static class Program
             return 59;
         }
         Console.WriteLine("ClientObservedCollection.UpdateFromRemote OOB guard & CrashShield: OK");
+
+        // 18) ToolToolbarHandlerComponent.StopHandling x64 ABI & null/deadlock guard
+        var tthType = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolToolbarHandlerComponent);
+        var tthInst = (Keen.Game2.Client.UI.HUD.Toolbar.ToolToolbarHandlerComponent)RuntimeHelpers.GetUninitializedObject(tthType);
+        tthInst.StopHandling(true, false).GetAwaiter().GetResult();
+        tthType.GetField("_currentTile", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(tthInst, new Keen.Game2.Simulation.GameSystems.Toolbars.ToolToolbarTile());
+        tthInst.StopHandling(true, false).GetAwaiter().GetResult();
+        Console.WriteLine("ToolToolbarHandlerComponent.StopHandling ABI & deadlock guard: OK");
 
         return 0;
     }
