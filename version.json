@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.2",
-    "tag":  "v2.3.2",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.2.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.2/SE2-Coop4P-Freunde-v2.3.2.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.2",
-    "zipSha256":  "F17AAFFF66E6A8008922FB51199DD87961A08927B70352DDB8349DBD8912779E",
-    "dllSha256":  "CD8AAF3AB8D1BD156A6A74A6CDF45EBD8E05BDA974635177335E819DC547E0F6",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.2 (Async Ore-Sync, budgeted OOP packet drain, CoopPerfDiagnostics)",
-    "publishedAt":  "2026-12-03T20:04:59Z"
+    "version":  "2.3.3",
+    "tag":  "v2.3.3",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.3.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.3/SE2-Coop4P-Freunde-v2.3.3.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.3",
+    "zipSha256":  "534797307DB9BC9E6B7EBAAC25615DBAE2A36864B4FAB80643CB097E0B00B819",
+    "dllSha256":  "89050E9D15B9DED2AAF5F3AD1EA002B61C5422E3A7DA07EB936E7E2CF898723D",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.3 (Fix x64 ABI crash on TerminalInventoryInteraction.TransferItemAsync)",
+    "publishedAt":  "2026-12-03T21:01:41Z"
 }

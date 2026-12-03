@@ -1848,7 +1848,7 @@ public static class CoopStabilityPatches
                 MethodInfo? transferMethod = tiiType.GetMethod("TransferItemAsync", BindingFlags.Public | BindingFlags.Instance);
                 Type? smType = tiiType.GetNestedTypes(BindingFlags.NonPublic)
                     .FirstOrDefault(t => t.Name.StartsWith("<TransferItemAsync>d__", StringComparison.Ordinal));
-                MethodInfo? transferRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourTransferItemAsync), BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo? transferRepl = typeof(TransferItemDetourTarget).GetMethod(nameof(TransferItemDetourTarget.Detour), BindingFlags.Public | BindingFlags.Instance);
 
                 if (transferMethod != null && smType != null && transferRepl != null)
                 {
@@ -1924,6 +1924,22 @@ public static class CoopStabilityPatches
     }
 
     // -------------------- STEAM P2P & SERVER REJOIN DETOURS --------------------
+
+    // Instance-ABI bridge: TerminalInventoryInteraction.TransferItemAsync returns a 16-byte struct Task<...>,
+    // so on Windows x64 ABI `this` is in RCX and the hidden return buffer is in RDX.
+    // A static detour would swap RCX/RDX and cause an immediate native AccessViolationException.
+    private sealed class TransferItemDetourTarget
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public Keen.VRage.Library.Threading.Task<(Keen.Game2.Simulation.WorldObjects.Items.ItemTransferResult Reason, Keen.VRage.Library.Mathematics.FixedPoint Amount, Keen.VRage.Library.Mathematics.FixedPoint Total)?> Detour(
+            Keen.Game2.Simulation.StreamedUI.Terminal.Inventories.InventoryModel targetInventory,
+            Keen.Game2.Simulation.StreamedUI.Terminal.Inventories.InventoryItemModel movedItem,
+            Keen.VRage.Library.Mathematics.FixedPoint? amount,
+            int? targetSlot)
+        {
+            return DetourTransferItemAsync(this, targetInventory, movedItem, amount, targetSlot);
+        }
+    }
 
     private static async Keen.VRage.Library.Threading.Task<(Keen.Game2.Simulation.WorldObjects.Items.ItemTransferResult Reason, Keen.VRage.Library.Mathematics.FixedPoint Amount, Keen.VRage.Library.Mathematics.FixedPoint Total)?> DetourTransferItemAsync(
         object self,

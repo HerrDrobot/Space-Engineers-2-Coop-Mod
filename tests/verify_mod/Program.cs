@@ -817,10 +817,61 @@ static class Program
         }
         Console.WriteLine("DetourOopProcessFromRemote & deferred queue uninitialized guard: OK");
 
+        // 16) TerminalInventoryInteraction.TransferItemAsync x64 struct-return ABI & CrashShield
+        var tiiType = typeof(Keen.Game2.Client.UI.TerminalScreen.TerminalInventoryInteraction);
+        var termInvField = tiiType.GetField("_terminalInventory", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var createProxyMethod = typeof(DispatchProxy).GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .First(m => m.Name == nameof(DispatchProxy.Create) && m.GetGenericArguments().Length == 2)
+            .MakeGenericMethod(termInvField.FieldType, typeof(MockTerminalInventoryProxy));
+        object mockInv = createProxyMethod.Invoke(null, null)!;
+        var mockInvCtrl = (MockTerminalInventoryProxy)mockInv;
+        var tii = (Keen.Game2.Client.UI.TerminalScreen.TerminalInventoryInteraction)RuntimeHelpers.GetUninitializedObject(tiiType);
+        termInvField.SetValue(tii, mockInv);
+        tiiType.GetField("_lifetime", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tii, new object());
+
+        mockInvCtrl.ShouldThrow = false;
+        var okTransfer = tii.TransferItemAsync(null!, null!, Keen.VRage.Library.Mathematics.FixedPoint.One, 0).GetAwaiter().GetResult();
+        if (!okTransfer.HasValue || okTransfer.Value.Amount != Keen.VRage.Library.Mathematics.FixedPoint.One)
+        {
+            Console.WriteLine($"FAIL: TransferItemAsync success path returned unexpected result: {okTransfer}");
+            return 55;
+        }
+
+        mockInvCtrl.ShouldThrow = true;
+        var shieldedTransfer = tii.TransferItemAsync(null!, null!, Keen.VRage.Library.Mathematics.FixedPoint.One, 0).GetAwaiter().GetResult();
+        if (shieldedTransfer.HasValue)
+        {
+            Console.WriteLine($"FAIL: TransferItemAsync fault path should have returned null, got: {shieldedTransfer}");
+            return 56;
+        }
+        Console.WriteLine("TerminalInventoryInteraction.TransferItemAsync x64 ABI & CrashShield: OK");
+
         return 0;
     }
 
     private sealed class TestObsObj { }
+
+    public class MockTerminalInventoryProxy : DispatchProxy
+    {
+        public bool ShouldThrow { get; set; }
+
+        private static async Keen.VRage.Library.Threading.Task<(Keen.Game2.Simulation.WorldObjects.Items.ItemTransferResult Reason, Keen.VRage.Library.Mathematics.FixedPoint Amount, Keen.VRage.Library.Mathematics.FixedPoint Total)> RunTransferAsync(bool shouldThrow)
+        {
+            if (shouldThrow)
+                throw new InvalidOperationException("Simulated NetworkStoryRemoteFaultException");
+
+            return (default, Keen.VRage.Library.Mathematics.FixedPoint.One, Keen.VRage.Library.Mathematics.FixedPoint.One);
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "TransferAsync")
+            {
+                return RunTransferAsync(ShouldThrow);
+            }
+            return null;
+        }
+    }
 
     public class MockDestroyHandlerProxy : DispatchProxy
     {
