@@ -351,6 +351,7 @@ public static class CoopStabilityPatches
     {
         _config = config;
         _log = log;
+        CoopPerfDiagnostics.Enabled = config.EnablePerfDiagnostics;
 
         // Do NOT call TryPreReserveFloraPhysicsDataTypes() here: calling RuntimeComponentInfo.For / RuntimeDataInfo.Of
         // before ProjectManager & Render12 finish loading shifts TypeId<T> / DataInfoIndexer and breaks Render12 Scene queries.
@@ -2813,13 +2814,19 @@ public static class CoopStabilityPatches
                 }
             }
 
-            // Populate nearby PlanetCompositeOreDeposit entries on joined client planets (!SharingInProcess).
-            if (localChar != null)
+            // Populate nearby PlanetCompositeOreDeposit entries on joined client planets (!SharingInProcess)
+            // only when client ore sync is enabled AND an ore detector / hand drill is actively in use.
+            if (localChar != null && _config.EnableClientOreSync && maxActiveDetectorRange > 0)
             {
-                CoopClientOreSync.SyncClientPlanetsAroundPlayer(clientSession, localChar, maxActiveDetectorRange > 0 ? maxActiveDetectorRange : 100.0, log);
+                CoopClientOreSync.SyncClientPlanetsAroundPlayer(clientSession, localChar, maxActiveDetectorRange, log);
             }
 
-            CoopClientOreSync.CaptureAndMaybeLogDiagnostics(clientSession, localChar, activeDrillEntity, _config, log);
+            if (_config.EnableOreDiagnostics)
+            {
+                long diagStart = Stopwatch.GetTimestamp();
+                CoopClientOreSync.CaptureAndMaybeLogDiagnostics(clientSession, localChar, activeDrillEntity, _config, log);
+                CoopPerfDiagnostics.RecordDurationTicks(PerfMetricKind.OreSyncDiagMs, diagStart);
+            }
 
             // 2. Ensure ColonizationMapSessionComponent has non-null _discoveriesPlayerData & _gpsMarkersData
             // Only query IPerPlayerData/IDiscoveries once IsReplicated == true to avoid pre-replication Assert/Fallback during loading.
@@ -4359,10 +4366,53 @@ public static class CoopStabilityPatches
         }
     }
 
-    private static unsafe void DetourOopProcessFromRemote(object self)
+    private static readonly string[] _chunkIndexStrings = BuildChunkIndexStrings();
+    private static string[] BuildChunkIndexStrings()
+    {
+        var arr = new string[32];
+        for (int i = 0; i < arr.Length; i++) arr[i] = i.ToString();
+        return arr;
+    }
+
+    private sealed class DeferredOopPacket
+    {
+        public GameServiceUser RemotePeer;
+        public byte[] Payload = Array.Empty<byte>();
+    }
+
+    private static readonly ConditionalWeakTable<object, Queue<DeferredOopPacket>> _deferredOopPackets = new();
+    private const double OopProcessBudgetMs = 4.0;
+    private const int MaxDeferredOopPackets = 256;
+
+    internal static int GetDeferredPacketCount(object sessionComp)
+    {
+        if (sessionComp == null) return 0;
+        if (_deferredOopPackets.TryGetValue(sessionComp, out Queue<DeferredOopPacket>? q))
+        {
+            lock (q) { return q.Count; }
+        }
+        return 0;
+    }
+
+    internal static void ClearDeferredPackets(object sessionComp)
+    {
+        if (sessionComp == null) return;
+        if (_deferredOopPackets.TryGetValue(sessionComp, out Queue<DeferredOopPacket>? q))
+        {
+            lock (q) { q.Clear(); }
+        }
+    }
+
+    internal static unsafe void DetourOopProcessFromRemote(object self)
     {
         if (self == null)
             return;
+
+        CoopPerfDiagnostics.RecordMainTickGap();
+        long tickStart = Stopwatch.GetTimestamp();
+        int packetsProcessed = 0;
+        int bytesProcessed = 0;
+        int chunksProcessed = 0;
 
         try
         {
@@ -4372,17 +4422,94 @@ public static class CoopStabilityPatches
 
             _oopCompOverrideReplayAction?.Invoke(self);
 
+            Queue<DeferredOopPacket>? deferredQueue = null;
+            _deferredOopPackets.TryGetValue(self, out deferredQueue);
+
+            // 1. Drain any FIFO-deferred packets from previous tick first (preserving strict channel-1 ordering)
+            if (deferredQueue != null)
+            {
+                while (true)
+                {
+                    DeferredOopPacket? pkt = null;
+                    lock (deferredQueue)
+                    {
+                        if (deferredQueue.Count > 0)
+                        {
+                            // Only respect budget between complete atomic packets after at least 1 packet runs,
+                            // unless backlog exceeds cap (in which case drain down to cap).
+                            if (packetsProcessed > 0 &&
+                                deferredQueue.Count <= MaxDeferredOopPackets &&
+                                CoopPerfDiagnostics.TicksToMs(Stopwatch.GetTimestamp() - tickStart) >= OopProcessBudgetMs)
+                            {
+                                break;
+                            }
+                            pkt = deferredQueue.Dequeue();
+                        }
+                    }
+                    if (pkt == null)
+                        break;
+
+                    object? transport = _oopCompTryGetTransportFunc?.Invoke(self, pkt.RemotePeer);
+                    if (transport != null)
+                    {
+                        chunksProcessed += ProcessOopPacket(transport, pkt.Payload);
+                    }
+                    packetsProcessed++;
+                    bytesProcessed += pkt.Payload.Length;
+                }
+            }
+
+            // 2. Read new packets from channel 1; if budget exceeded mid-burst, buffer remaining packets FIFO without dropping
             while (communication.TryReadNextMessage(1, out IPeerToPeerSession.Message message))
             {
                 using (message)
                 {
+                    ReadOnlySpan<byte> contents = message.GetContents();
+                    bool hasDeferredBacklog = deferredQueue != null && GetQueueCountUnsafe(deferredQueue) > 0;
+                    bool overBudget = packetsProcessed > 0 &&
+                                      CoopPerfDiagnostics.TicksToMs(Stopwatch.GetTimestamp() - tickStart) >= OopProcessBudgetMs;
+
+                    if (hasDeferredBacklog || overBudget)
+                    {
+                        deferredQueue ??= _deferredOopPackets.GetOrCreateValue(self);
+                        int qCount;
+                        lock (deferredQueue)
+                        {
+                            if (deferredQueue.Count < MaxDeferredOopPackets)
+                            {
+                                deferredQueue.Enqueue(new DeferredOopPacket
+                                {
+                                    RemotePeer = message.RemotePeer,
+                                    Payload = contents.ToArray()
+                                });
+                                qCount = deferredQueue.Count;
+                                continue;
+                            }
+                            qCount = deferredQueue.Count;
+                        }
+                        // Queue at cap: fall through and process synchronously rather than dropping or growing unboundedly
+                        _ = qCount;
+                    }
+
                     object? transport = _oopCompTryGetTransportFunc?.Invoke(self, message.RemotePeer);
                     if (transport == null)
                         continue;
 
-                    ProcessOopPacket(transport, message.GetContents());
+                    chunksProcessed += ProcessOopPacket(transport, contents);
+                    packetsProcessed++;
+                    bytesProcessed += contents.Length;
                 }
             }
+
+            int remainingDeferred = deferredQueue != null ? GetQueueCountUnsafe(deferredQueue) : 0;
+            CoopPerfDiagnostics.SetPendingNetworkPackets(remainingDeferred);
+            if (packetsProcessed > 0)
+            {
+                CoopPerfDiagnostics.RecordSample(PerfMetricKind.NetPacketsPerTick, packetsProcessed);
+                CoopPerfDiagnostics.RecordSample(PerfMetricKind.NetBytesPerTick, bytesProcessed);
+                CoopPerfDiagnostics.RecordSample(PerfMetricKind.NetChunksPerTick, chunksProcessed);
+            }
+            CoopPerfDiagnostics.RecordDurationTicks(PerfMetricKind.NetProcessFromRemoteMs, tickStart, "ProcessFromRemote");
         }
         catch (Exception ex)
         {
@@ -4390,10 +4517,15 @@ public static class CoopStabilityPatches
         }
     }
 
-    private static unsafe void ProcessOopPacket(object transport, ReadOnlySpan<byte> data)
+    private static int GetQueueCountUnsafe(Queue<DeferredOopPacket> q)
+    {
+        lock (q) { return q.Count; }
+    }
+
+    private static unsafe int ProcessOopPacket(object transport, ReadOnlySpan<byte> data)
     {
         if (_oopCreateDeserializeCtxFunc == null || _oopDispatchChunkAction == null)
-            return;
+            return 0;
 
         List<object> chunks = _oopDecodedChunksScratch ??= new List<object>(16);
         chunks.Clear();
@@ -4406,7 +4538,7 @@ public static class CoopStabilityPatches
             int count = reader.GetChunks().Count;
             for (int i = 0; i < count; i++)
             {
-                string chunkName = i == 0 ? "[Main]" : i.ToString();
+                string chunkName = i == 0 ? "[Main]" : (i < _chunkIndexStrings.Length ? _chunkIndexStrings[i] : i.ToString());
                 try
                 {
                     object item = reader.ReadChunk<object>(chunkName);
@@ -4429,11 +4561,13 @@ public static class CoopStabilityPatches
             }
         }
 
-        for (int i = 0; i < chunks.Count; i++)
+        int processed = chunks.Count;
+        for (int i = 0; i < processed; i++)
         {
             _oopDispatchChunkAction(transport, chunks[i]);
         }
         chunks.Clear();
+        return processed;
     }
 
     private static bool IsNoMatchingLocalPairing(Exception ex)

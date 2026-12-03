@@ -747,6 +747,76 @@ static class Program
         }
         Console.WriteLine("GameClientNetworkingComponent 30s hello-timeout, sync disposal & Steam CloseConnection idempotence: OK");
 
+        // 13) CoopPerfDiagnostics disabled-zero-overhead, percentile math & control-state tracking
+        CoopPerfDiagnostics.Reset();
+        CoopPerfDiagnostics.Enabled = false;
+        CoopPerfDiagnostics.RecordSample(PerfMetricKind.FrameGapMs, 42.0);
+        PerfSummarySnapshot disabledSnap = CoopPerfDiagnostics.GetSummary(PerfMetricKind.FrameGapMs);
+        if (disabledSnap.SampleCount != 0)
+        {
+            Console.WriteLine($"FAIL: CoopPerfDiagnostics recorded sample while disabled (SampleCount={disabledSnap.SampleCount}).");
+            return 48;
+        }
+        CoopPerfDiagnostics.Enabled = true;
+        for (int i = 1; i <= 100; i++)
+        {
+            CoopPerfDiagnostics.RecordSample(PerfMetricKind.FrameGapMs, i);
+        }
+        PerfSummarySnapshot enabledSnap = CoopPerfDiagnostics.GetSummary(PerfMetricKind.FrameGapMs);
+        if (enabledSnap.SampleCount != 100 || Math.Abs(enabledSnap.Max - 100.0) > 0.01 || enabledSnap.P50 < 49.0 || enabledSnap.P50 > 51.0 || enabledSnap.P95 < 94.0 || enabledSnap.P95 > 96.0 || enabledSnap.P99 < 98.0 || enabledSnap.P99 > 100.0)
+        {
+            Console.WriteLine($"FAIL: CoopPerfDiagnostics percentile mismatch: count={enabledSnap.SampleCount}, p50={enabledSnap.P50}, p95={enabledSnap.P95}, p99={enabledSnap.P99}, max={enabledSnap.Max}");
+            CoopPerfDiagnostics.Enabled = false;
+            CoopPerfDiagnostics.Reset();
+            return 49;
+        }
+        CoopPerfDiagnostics.RecordControlState(isNeutral: true, System.Diagnostics.Stopwatch.GetTimestamp());
+        if (!CoopPerfDiagnostics.LastObservedMoveNeutral)
+        {
+            Console.WriteLine("FAIL: CoopPerfDiagnostics.LastObservedMoveNeutral was not updated.");
+            CoopPerfDiagnostics.Enabled = false;
+            CoopPerfDiagnostics.Reset();
+            return 50;
+        }
+        CoopPerfDiagnostics.Enabled = false;
+        CoopPerfDiagnostics.Reset();
+        Console.WriteLine("CoopPerfDiagnostics disabled-zero-overhead, percentiles & control-state: OK");
+
+        // 14) CoopClientOreSync cache stats & disabled EnableOreDiagnostics fast-exit
+        CoopClientOreSync.ClearCacheForTest();
+        var cacheStats = CoopClientOreSync.GetCacheStats();
+        if (cacheStats.Hits != 0 || cacheStats.Misses != 0 || cacheStats.DedupSkipped != 0 || cacheStats.CachedCount != 0)
+        {
+            Console.WriteLine($"FAIL: CoopClientOreSync.ClearCacheForTest left non-zero stats: {cacheStats}");
+            return 51;
+        }
+        var disabledDiagConfig = new CoopConfig { EnableOreDiagnostics = false };
+        var diagSnap = CoopClientOreSync.CaptureAndMaybeLogDiagnostics(null!, null, null, disabledDiagConfig, _ => { });
+        if (diagSnap.PlanetCount != 0 || diagSnap.SyncedSectors != 0 || diagSnap.SyncedDeposits != 0)
+        {
+            Console.WriteLine($"FAIL: Disabled CaptureAndMaybeLogDiagnostics returned non-empty snapshot: {diagSnap}");
+            return 52;
+        }
+        Console.WriteLine("CoopClientOreSync cache stats & disabled diagnostics fast-exit: OK");
+
+        // 15) DetourOopProcessFromRemote & deferred packet queue guard on uninitialized component
+        Type? oopCompTypePerf = mpAsm.GetType("Keen.VRage.Multiplayer.Transport.OutOfProcess.Server.OutOfProcessServerPeerTransportSessionComponent");
+        if (oopCompTypePerf == null)
+        {
+            Console.WriteLine("FAIL: OutOfProcessServerPeerTransportSessionComponent type not found.");
+            return 53;
+        }
+        object uninitOopComp = RuntimeHelpers.GetUninitializedObject(oopCompTypePerf);
+        CoopStabilityPatches.ClearDeferredPackets(uninitOopComp);
+        CoopStabilityPatches.DetourOopProcessFromRemote(uninitOopComp);
+        int deferredAfter = CoopStabilityPatches.GetDeferredPacketCount(uninitOopComp);
+        if (deferredAfter != 0)
+        {
+            Console.WriteLine($"FAIL: Expected 0 deferred packets on uninitialized component, got {deferredAfter}.");
+            return 54;
+        }
+        Console.WriteLine("DetourOopProcessFromRemote & deferred queue uninitialized guard: OK");
+
         return 0;
     }
 

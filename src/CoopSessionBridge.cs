@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using System.Threading;
@@ -165,8 +166,11 @@ internal sealed class CoopSessionBridge : IDisposable
 						Interlocked.CompareExchange(ref _clientReconcileInFlight, 1, 0) == 0)
 					{
 						long sessionGen = CoopStabilityPatches.CurrentSessionGeneration;
+						long dcsReqStart = Stopwatch.GetTimestamp();
 						clientScene.MoveToDCS<TransformsFinalized>().OnCompleted(() =>
 						{
+							long cbStart = Stopwatch.GetTimestamp();
+							CoopPerfDiagnostics.RecordDurationTicks(PerfMetricKind.MoveToDcsWaitMs, dcsReqStart);
 							try
 							{
 								if (Volatile.Read(in _maintenanceDisposed) == 0 &&
@@ -175,6 +179,7 @@ internal sealed class CoopSessionBridge : IDisposable
 								{
 									CoopStabilityPatches.ReconcileClientOreDetectorsAndMap(clientSession, _log);
 									CoopStabilityPatches.EnsureClientToolbarSynced(clientSession, _log);
+									CoopPerfDiagnostics.MaybeLogSummaryThrottled(_log);
 								}
 							}
 							catch
@@ -182,6 +187,7 @@ internal sealed class CoopSessionBridge : IDisposable
 							}
 							finally
 							{
+								CoopPerfDiagnostics.RecordDurationTicks(PerfMetricKind.MoveToDcsCallbackMs, cbStart, "MoveToDCS_Reconcile");
 								Interlocked.Exchange(ref _clientReconcileInFlight, 0);
 							}
 						});

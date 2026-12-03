@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.1",
-    "tag":  "v2.3.1",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.1.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.1/SE2-Coop4P-Freunde-v2.3.1.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.1",
-    "zipSha256":  "644983F85791AA272BF51597CE78545559EDA435615DD853494D50452A12D7EC",
-    "dllSha256":  "28F6A28E3E7EEC3C8C2C27B315EA0250032F4F167CB6ECA21707D5CA5B27D1FC",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.1",
-    "publishedAt":  "2026-12-03T15:00:37Z"
+    "version":  "2.3.2",
+    "tag":  "v2.3.2",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.2.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.2/SE2-Coop4P-Freunde-v2.3.2.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.2",
+    "zipSha256":  "F17AAFFF66E6A8008922FB51199DD87961A08927B70352DDB8349DBD8912779E",
+    "dllSha256":  "CD8AAF3AB8D1BD156A6A74A6CDF45EBD8E05BDA974635177335E819DC547E0F6",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.2 (Async Ore-Sync, budgeted OOP packet drain, CoopPerfDiagnostics)",
+    "publishedAt":  "2026-12-03T20:04:59Z"
 }

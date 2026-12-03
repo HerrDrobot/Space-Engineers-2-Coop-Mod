@@ -49,6 +49,10 @@ public sealed class CoopConfig
 
     public bool EnableOreDiagnostics { get; set; } = false;
 
+    public bool EnablePerfDiagnostics { get; set; } = false;
+
+    public bool EnableClientOreSync { get; set; } = true;
+
     public bool AutoExportDesktopReportOnExit { get; set; } = false;
 
     public bool AutoCheckUpdates { get; set; } = true;

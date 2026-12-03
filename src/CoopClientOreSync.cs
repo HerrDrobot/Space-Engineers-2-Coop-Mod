@@ -1,10 +1,15 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Keen.Game2.Client.GameSystems.CameraSystems;
 using Keen.Game2.Client.GameSystems.GPS;
 using Keen.Game2.Client.GameSystems.OreDetection;
@@ -58,20 +63,28 @@ internal readonly record struct ClientOreDiagnosticsSnapshot(
 
 /// <summary>
 /// Deterministically materializes local PlanetCompositeOreDeposit entries on joined client planets
-/// (!VoxelPlanetComponent.SharingInProcess) so Hand/Ship Ore Detectors and terrain voxels see the
-/// exact server deposits without spawning server-only entities.
+/// (!VoxelPlanetComponent.SharingInProcess) using off-thread sector preparation, an LRU cache,
+/// deduplicated requests, and a strict per-tick DCS commit budget (~1.5 ms across all planets).
 /// </summary>
 internal static class CoopClientOreSync
 {
+    internal readonly record struct OreDepositSpec(Vector3 DepositCenter, float Radius, VoxelMaterialDefinition Material);
+
     private sealed class PlanetSyncState
     {
         public readonly object SyncRoot = new();
         public long SessionGen;
+        public int PlanetSeed;
         public object? SectorStorage;
         public object? SurfaceLayer;
         public float SectorSize;
         public float FaceSize;
         public int SizeRatio;
+        public int ConsecutiveFailures;
+        public long BackoffUntilTicks;
+        public byte LastCenterFace = byte.MaxValue;
+        public Vector2I LastCenterOffset = new Vector2I(int.MinValue, int.MinValue);
+        public double LastEnterRadius = -1;
         public readonly Dictionary<long, SectorDepositEntry> LoadedSectors = new();
     }
 
@@ -81,15 +94,60 @@ internal static class CoopClientOreSync
         public readonly List<object> CompositeDepositBoxes = new();
     }
 
-    private const int MaxSectorsPerSyncPass = 4;
+    private sealed class SectorPrepRequest
+    {
+        public long SessionGen;
+        public int PlanetHash;
+        public int PlanetSeed;
+        public long PackedSectorId;
+        public object SectorStorage = null!;
+        public object SectorId = null!;
+        public BoundingBox2 ProjRange;
+        public Vector3 ShapeCenter;
+        public Vector3 ApproxCenterLocal;
+        public double DistSq;
+    }
+
+    private sealed class PreparedSectorResult
+    {
+        public long SessionGen;
+        public int PlanetHash;
+        public int PlanetSeed;
+        public long PackedSectorId;
+        public Vector3 ApproxCenterLocal;
+        public OreDepositSpec[] Deposits = Array.Empty<OreDepositSpec>();
+        public bool Failed;
+    }
+
+    private const int MaxCommitSectorsPerTick = 2;
+    private const int MaxUnloadSectorsPerTick = 4;
+    private const double CommitBudgetMs = 1.5;
+    private const int MaxPrepQueueSize = 8;
+    private const int MaxSectorCacheEntries = 512;
     private const double MinSyncEnterRadiusMeters = 800.0;
     private const double HysteresisMarginMeters = 500.0;
+    private const int MaxConsecutivePlanetFailures = 3;
 
     private static readonly object _reflectionLock = new();
     private static readonly object _stateLock = new();
     private static readonly Dictionary<(long SessionGen, int PlanetHash), PlanetSyncState> _planetStates = new();
     private static readonly HashSet<Entity> _trackedClientDrills = new(ReferenceEqualityComparer.Instance);
     private static ClientOreDiagnosticsSnapshot? _lastDiagSnapshot;
+
+    // LRU sector cache keyed by (PlanetSeed, PackedSectorId)
+    private static readonly object _cacheLock = new();
+    private static readonly Dictionary<(int Seed, long PackedId), LinkedListNode<((int Seed, long PackedId) Key, OreDepositSpec[] Deposits)>> _sectorOreCache = new();
+    private static readonly LinkedList<((int Seed, long PackedId) Key, OreDepositSpec[] Deposits)> _sectorOreLru = new();
+    private static long _cacheHits;
+    private static long _cacheMisses;
+
+    // Background sector prep queue & deduplication
+    private static readonly object _prepLock = new();
+    private static readonly HashSet<(long SessionGen, int PlanetHash, long PackedId)> _inFlightOrQueued = new();
+    private static readonly Queue<SectorPrepRequest> _pendingPrepQueue = new();
+    private static readonly ConcurrentQueue<PreparedSectorResult> _completedPrepQueue = new();
+    private static int _prepWorkerRunning;
+    private static long _dedupSkipped;
 
     private static bool _reflectionAttempted;
     private static bool _reflectionReady;
@@ -145,19 +203,36 @@ internal static class CoopClientOreSync
     private static Type? _sectorBuilderType;
     private static ConstructorInfo? _sectorBuilderCtor;
     private static PropertyInfo? _builderOresProp;
+    private static PropertyInfo? _builderGenerationTaskProp;
     private static MethodInfo? _builderDisposeMethod;
     private static FieldInfo? _orePositionField;
     private static FieldInfo? _oreRadiusField;
     private static FieldInfo? _oreMaterialField;
     private static Type? _sizeEstimatorDataType;
+    private static Delegate? _nullDepsCallbackDelegate;
 
     private static Type? _envSpawnerImplType;
     private static MethodInfo? _getSurfaceEnvMethod;
     private static MethodInfo? _getUndergroundEnvMethod;
     private static MethodInfo? _requestPrefabMethod;
 
+    internal static (long Hits, long Misses, long DedupSkipped, int CachedCount) GetCacheStats()
+    {
+        lock (_cacheLock)
+        {
+            return (Volatile.Read(ref _cacheHits), Volatile.Read(ref _cacheMisses), Volatile.Read(ref _dedupSkipped), _sectorOreCache.Count);
+        }
+    }
+
     internal static void ClearAll()
     {
+        lock (_prepLock)
+        {
+            _pendingPrepQueue.Clear();
+            _inFlightOrQueued.Clear();
+        }
+        while (_completedPrepQueue.TryDequeue(out _)) { }
+
         lock (_stateLock)
         {
             foreach (PlanetSyncState state in _planetStates.Values)
@@ -175,6 +250,18 @@ internal static class CoopClientOreSync
             _trackedClientDrills.Clear();
             _lastDiagSnapshot = null;
         }
+    }
+
+    internal static void ClearCacheForTest()
+    {
+        lock (_cacheLock)
+        {
+            _sectorOreCache.Clear();
+            _sectorOreLru.Clear();
+        }
+        Volatile.Write(ref _cacheHits, 0);
+        Volatile.Write(ref _cacheMisses, 0);
+        Volatile.Write(ref _dedupSkipped, 0);
     }
 
     internal static void TrackClientDrill(Entity toolEntity)
@@ -269,6 +356,7 @@ internal static class CoopClientOreSync
                 Type? genOreType = FindType(voxelAsm, voxelClientAsm, "Keen.VRage.Voxels.Storage.Planet.PlanetEnvironment.GeneratedPlanetOre", "GeneratedPlanetOre");
                 _sizeEstimatorDataType = FindType(voxelAsm, voxelClientAsm, "Keen.VRage.Voxels.Storage.Planet.PlanetEnvironment.SizeEstimatorData", "SizeEstimatorData");
                 Type? iEnvSpawnerType = FindType(voxelAsm, voxelClientAsm, "Keen.VRage.Voxels.Storage.Planet.PlanetEnvironment.IEnvironmentSpawner", "IEnvironmentSpawner");
+                Type? iEnvDataType = FindType(voxelAsm, voxelClientAsm, "Keen.VRage.Voxels.Storage.Planet.PlanetEnvironment.IPlanetEnvironmentData", "IPlanetEnvironmentData");
 
                 if ((_planetStorageProp == null && _planetProviderProp == null) ||
                     (_detailCompositionProp == null && _detailCompositionField == null) ||
@@ -277,11 +365,7 @@ internal static class CoopClientOreSync
                     _sectorHelpersType == null || _sectorIdType == null || _sectorBuilderType == null ||
                     genOreType == null || _sizeEstimatorDataType == null || iEnvSpawnerType == null)
                 {
-                    log?.Invoke(
-                        $"[OreSync] Missing VRage.Voxels types: StorageProp={_planetStorageProp != null}, ProviderProp={_planetProviderProp != null}, Comp={(_detailCompositionProp != null || _detailCompositionField != null)}, " +
-                        $"DetailProv={providerType != null}, CDD={_compositeDepositDataType != null}, Intent={intentType != null}, Storage={_sectorStorageType != null}, " +
-                        $"Layer={layerType != null}, Clipmap={clipmapType != null}, Helpers={_sectorHelpersType != null}, SectorId={_sectorIdType != null}, " +
-                        $"Builder={_sectorBuilderType != null}, GenOre={genOreType != null}, SizeEst={_sizeEstimatorDataType != null}, ISpawner={iEnvSpawnerType != null}");
+                    log?.Invoke("[OreSync] Missing required VRage.Voxels internal types.");
                     return false;
                 }
 
@@ -322,10 +406,16 @@ internal static class CoopClientOreSync
 
                 _sectorBuilderCtor = _sectorBuilderType.GetConstructors(anyInst)[0];
                 _builderOresProp = _sectorBuilderType.GetProperty("Ores", anyInst);
+                _builderGenerationTaskProp = _sectorBuilderType.GetProperty("GenerationTask", anyInst);
                 _builderDisposeMethod = _sectorBuilderType.GetMethod("Dispose", anyInst);
                 _orePositionField = genOreType.GetField("Position", anyInst);
                 _oreRadiusField = genOreType.GetField("Radius", anyInst);
                 _oreMaterialField = genOreType.GetField("Material", anyInst);
+
+                if (iEnvDataType != null && _sectorIdType != null)
+                {
+                    _nullDepsCallbackDelegate = BuildSafeDependencyCallback(_sectorIdType, iEnvDataType);
+                }
 
                 _envSpawnerImplType = BuildDynamicSpawnerType(voxelAsm, iEnvSpawnerType);
 
@@ -341,7 +431,7 @@ internal static class CoopClientOreSync
 
                 if (!_reflectionReady)
                 {
-                    log?.Invoke($"[OreSync] Incomplete VRage.Voxels reflection binding (add={_compAddDepositMethod != null}, rem={_compRemoveDepositMethod != null}, storCtor={_sectorStorageCtor != null}, oreCfg={_storageOreConfigProp != null}, surf={_storageSurfaceField != null}, sectorSize={_helpersGetSectorSizeMethod != null}, proj={_helpersGetSectorProjRangeMethod != null}, neighbor={_helpersGetNeighborSectorMethod != null}, conv={_helpersConvertCellIdMethod != null}, sidCtor={_sectorIdCtor != null}, bCtor={_sectorBuilderCtor != null}, ores={_builderOresProp != null}, orePos={_orePositionField != null}, clipmap={_clipmapGetCellIdMethod != null}, layer={_layerComputeTargetClipmapMethod != null}, spawner={_envSpawnerImplType != null}).");
+                    log?.Invoke("[OreSync] Incomplete VRage.Voxels reflection binding.");
                 }
                 return _reflectionReady;
             }
@@ -350,6 +440,22 @@ internal static class CoopClientOreSync
                 log?.Invoke("[OreSync] Reflection init failed: " + ex.Message);
                 return false;
             }
+        }
+    }
+
+    private static Delegate? BuildSafeDependencyCallback(Type sectorIdType, Type iEnvDataType)
+    {
+        try
+        {
+            Type taskGeneric = typeof(Keen.VRage.Library.Threading.Task<>).MakeGenericType(iEnvDataType);
+            Type funcType = typeof(Func<,>).MakeGenericType(sectorIdType, taskGeneric);
+            ParameterExpression param = Expression.Parameter(sectorIdType, "_");
+            DefaultExpression defaultTask = Expression.Default(taskGeneric);
+            return Expression.Lambda(funcType, defaultTask, param).Compile();
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -390,11 +496,8 @@ internal static class CoopClientOreSync
     {
         var dynName = new AssemblyName("SE2CoopMod.ClientOreSpawnerDyn");
         AssemblyBuilder asmBuilder = AssemblyBuilder.DefineDynamicAssembly(dynName, AssemblyBuilderAccess.Run);
-
         ModuleBuilder modBuilder = asmBuilder.DefineDynamicModule("Main");
 
-        // Define System.Runtime.CompilerServices.IgnoresAccessChecksToAttribute in the dynamic assembly
-        // so CoreCLR allows implementing VRage.Voxels' internal IEnvironmentSpawner interface cleanly.
         TypeBuilder attrBuilder = modBuilder.DefineType(
             "System.Runtime.CompilerServices.IgnoresAccessChecksToAttribute",
             TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Class,
@@ -411,16 +514,13 @@ internal static class CoopClientOreSync
         attrIl.Emit(OpCodes.Ldarg_1);
         attrIl.Emit(OpCodes.Stfld, attrNameField);
         attrIl.Emit(OpCodes.Ret);
-        Type attrType = attrBuilder.CreateType();
+        _ = attrBuilder.CreateType();
 
         string? voxelAsmName = voxelAsm.GetName().Name;
         if (!string.IsNullOrEmpty(voxelAsmName))
         {
             asmBuilder.SetCustomAttribute(new CustomAttributeBuilder(attrCtor, new object[] { voxelAsmName }));
         }
-
-        // Also define attributeUsage optional, attribute is already recognized by runtime.
-        _ = attrType;
 
         TypeBuilder tb = modBuilder.DefineType(
             "SE2CoopMod.DynamicClientOreSpawner",
@@ -448,20 +548,27 @@ internal static class CoopClientOreSync
 
         foreach (MethodInfo ifaceMethod in iEnvSpawnerType.GetMethods())
         {
-            ParameterInfo[] parameters = ifaceMethod.GetParameters();
-            Type[] paramTypes = new Type[parameters.Length];
-            for (int i = 0; i < parameters.Length; i++)
-                paramTypes[i] = parameters[i].ParameterType;
+            ParameterInfo[] ps = ifaceMethod.GetParameters();
+            Type[] pTypes = new Type[ps.Length];
+            for (int i = 0; i < ps.Length; i++) pTypes[i] = ps[i].ParameterType;
 
             MethodBuilder mb = tb.DefineMethod(
                 ifaceMethod.Name,
                 MethodAttributes.Public | MethodAttributes.Virtual | MethodAttributes.Final | MethodAttributes.HideBySig | MethodAttributes.NewSlot,
                 ifaceMethod.ReturnType,
-                paramTypes);
-
+                pTypes);
             ILGenerator il = mb.GetILGenerator();
+
             switch (ifaceMethod.Name)
             {
+                case "CanSpawnInBounds":
+                    il.Emit(OpCodes.Ldc_I4_1);
+                    il.Emit(OpCodes.Ret);
+                    break;
+                case "IsSectorPending":
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+                    break;
                 case "GetSurfaceEnvironments":
                     il.Emit(OpCodes.Ldarg_0);
                     il.Emit(OpCodes.Ldfld, surfField);
@@ -472,22 +579,9 @@ internal static class CoopClientOreSync
                     il.Emit(OpCodes.Ldfld, underField);
                     il.Emit(OpCodes.Ret);
                     break;
-                case "RequestPrefab":
-                    il.Emit(OpCodes.Ldarg_1);
-                    il.Emit(OpCodes.Ret);
-                    break;
-                case "CanSpawnInBounds":
-                    il.Emit(OpCodes.Ldc_I4_1);
-                    il.Emit(OpCodes.Ret);
-                    break;
                 default:
                     if (ifaceMethod.ReturnType == typeof(void))
                     {
-                        il.Emit(OpCodes.Ret);
-                    }
-                    else if (ifaceMethod.ReturnType == typeof(bool))
-                    {
-                        il.Emit(OpCodes.Ldc_I4_0);
                         il.Emit(OpCodes.Ret);
                     }
                     else if (ifaceMethod.ReturnType.IsValueType)
@@ -624,6 +718,216 @@ internal static class CoopClientOreSync
         return storageProvider.GetType().GetProperty("Shape", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(storageProvider);
     }
 
+    private static bool TryGetCachedSector(int seed, long packedId, out OreDepositSpec[] specs)
+    {
+        lock (_cacheLock)
+        {
+            if (_sectorOreCache.TryGetValue((seed, packedId), out var node))
+            {
+                _sectorOreLru.Remove(node);
+                _sectorOreLru.AddFirst(node);
+                specs = node.Value.Deposits;
+                Interlocked.Increment(ref _cacheHits);
+                return true;
+            }
+            Interlocked.Increment(ref _cacheMisses);
+            specs = Array.Empty<OreDepositSpec>();
+            return false;
+        }
+    }
+
+    private static void PutCachedSector(int seed, long packedId, OreDepositSpec[] specs)
+    {
+        lock (_cacheLock)
+        {
+            var key = (seed, packedId);
+            if (_sectorOreCache.TryGetValue(key, out var existing))
+            {
+                _sectorOreLru.Remove(existing);
+                existing.Value = (key, specs);
+                _sectorOreLru.AddFirst(existing);
+                return;
+            }
+
+            if (_sectorOreCache.Count >= MaxSectorCacheEntries && _sectorOreLru.Last != null)
+            {
+                var last = _sectorOreLru.Last;
+                _sectorOreLru.RemoveLast();
+                _sectorOreCache.Remove(last.Value.Key);
+            }
+
+            var node = _sectorOreLru.AddFirst((key, specs));
+            _sectorOreCache[key] = node;
+        }
+    }
+
+    /// <summary>
+    /// Generates ore specs for one sector using PlanetEnvironmentSectorObjectBuilder, verifying
+    /// GenerationTask completion and passing a non-null dependency callback.
+    /// </summary>
+    internal static bool TryGenerateSectorOres(
+        int planetSeed,
+        object sectorStorage,
+        object sectorId,
+        BoundingBox2 projRange,
+        Vector3 shapeCenter,
+        out OreDepositSpec[] deposits,
+        Action<string>? log = null)
+    {
+        deposits = Array.Empty<OreDepositSpec>();
+        if (!EnsureReflectionInit(log) || sectorStorage == null || sectorId == null)
+            return false;
+
+        object sizeEstimator = Activator.CreateInstance(_sizeEstimatorDataType!, nonPublic: true)!;
+        Action<Vector2I> onCleanUp = static _ => { };
+        object builder = _sectorBuilderCtor!.Invoke(new object?[]
+        {
+            sectorId,
+            projRange,
+            (long)planetSeed,
+            sectorStorage,
+            sizeEstimator,
+            onCleanUp,
+            _nullDepsCallbackDelegate
+        });
+
+        try
+        {
+            // Verify GenerationTask completed cleanly before reading Ores
+            if (_builderGenerationTaskProp?.GetValue(builder) is Keen.VRage.Library.Threading.Task genTask)
+            {
+                try
+                {
+                    genTask.GetAwaiter().GetResult();
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            if (_builderOresProp!.GetValue(builder) is IEnumerable ores)
+            {
+                var list = new List<OreDepositSpec>(8);
+                foreach (object? oreObj in ores)
+                {
+                    if (oreObj == null) continue;
+                    Vector3 pos = (Vector3)_orePositionField!.GetValue(oreObj)!;
+                    float radius = (float)_oreRadiusField!.GetValue(oreObj)!;
+                    VoxelMaterialDefinition? mat = _oreMaterialField!.GetValue(oreObj) as VoxelMaterialDefinition;
+                    if (mat == null || radius <= 0f) continue;
+
+                    list.Add(new OreDepositSpec(shapeCenter + pos, radius, mat));
+                }
+                deposits = list.Count == 0 ? Array.Empty<OreDepositSpec>() : list.ToArray();
+            }
+            return true;
+        }
+        finally
+        {
+            _builderDisposeMethod?.Invoke(builder, null);
+        }
+    }
+
+    private static void EnqueueSectorPrep(SectorPrepRequest req)
+    {
+        bool startWorker = false;
+        lock (_prepLock)
+        {
+            var dedupKey = (req.SessionGen, req.PlanetHash, req.PackedSectorId);
+            if (_inFlightOrQueued.Contains(dedupKey))
+            {
+                Interlocked.Increment(ref _dedupSkipped);
+                return;
+            }
+            if (_pendingPrepQueue.Count >= MaxPrepQueueSize)
+                return;
+
+            _inFlightOrQueued.Add(dedupKey);
+            _pendingPrepQueue.Enqueue(req);
+            if (Interlocked.CompareExchange(ref _prepWorkerRunning, 1, 0) == 0)
+            {
+                startWorker = true;
+            }
+        }
+
+        if (startWorker)
+        {
+            _ = Task.Run(ProcessPrepQueueBackground);
+        }
+    }
+
+    private static void ProcessPrepQueueBackground()
+    {
+        try
+        {
+            while (true)
+            {
+                SectorPrepRequest? req;
+                lock (_prepLock)
+                {
+                    if (_pendingPrepQueue.Count == 0)
+                    {
+                        Interlocked.Exchange(ref _prepWorkerRunning, 0);
+                        return;
+                    }
+                    req = _pendingPrepQueue.Dequeue();
+                }
+
+                long bgStart = Stopwatch.GetTimestamp();
+                bool ok = false;
+                OreDepositSpec[] specs = Array.Empty<OreDepositSpec>();
+                try
+                {
+                    if (req.SessionGen == CoopStabilityPatches.CurrentSessionGeneration)
+                    {
+                        ok = TryGenerateSectorOres(
+                            req.PlanetSeed,
+                            req.SectorStorage,
+                            req.SectorId,
+                            req.ProjRange,
+                            req.ShapeCenter,
+                            out specs);
+                        if (ok)
+                        {
+                            PutCachedSector(req.PlanetSeed, req.PackedSectorId, specs);
+                        }
+                    }
+                }
+                catch
+                {
+                    ok = false;
+                }
+                finally
+                {
+                    lock (_prepLock)
+                    {
+                        _inFlightOrQueued.Remove((req.SessionGen, req.PlanetHash, req.PackedSectorId));
+                    }
+                    CoopPerfDiagnostics.RecordDurationTicks(PerfMetricKind.OreSyncBgGenMs, bgStart);
+                }
+
+                if (req.SessionGen == CoopStabilityPatches.CurrentSessionGeneration)
+                {
+                    _completedPrepQueue.Enqueue(new PreparedSectorResult
+                    {
+                        SessionGen = req.SessionGen,
+                        PlanetHash = req.PlanetHash,
+                        PlanetSeed = req.PlanetSeed,
+                        PackedSectorId = req.PackedSectorId,
+                        ApproxCenterLocal = req.ApproxCenterLocal,
+                        Deposits = specs,
+                        Failed = !ok
+                    });
+                }
+            }
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _prepWorkerRunning, 0);
+        }
+    }
+
     internal static void SyncClientPlanetsAroundPlayer(
         Session clientSession,
         Entity? localChar,
@@ -641,13 +945,18 @@ internal static class CoopClientOreSync
             return;
         }
 
+        long commitStartTicks = Stopwatch.GetTimestamp();
         Vector3D playerWorldPos = localChar.Data.GetWorldTransform().Position;
         long gen = CoopStabilityPatches.CurrentSessionGeneration;
         double enterRadius = Math.Max(detectorRangeMeters + 250.0, MinSyncEnterRadiusMeters);
         double exitRadius = enterRadius + HysteresisMarginMeters;
+        int committedTotal = 0;
 
         foreach (Entity planetEntity in clientSession.GetEntitiesOfType<VoxelPlanetComponent>())
         {
+            if (CoopPerfDiagnostics.TicksToMs(Stopwatch.GetTimestamp() - commitStartTicks) >= CommitBudgetMs)
+                break;
+
             if (planetEntity == null || planetEntity.Scene == null)
                 continue;
 
@@ -659,7 +968,7 @@ internal static class CoopClientOreSync
             object? shapeProvider = TryGetShapeProvider(storageProvider);
             PlanetCompositeDetailComponent? detailComp = planetEntity.TryGet<PlanetCompositeDetailComponent>();
             PlanetBiomeMapComponent? biomeComp = planetEntity.TryGet<PlanetBiomeMapComponent>();
-            if (shapeProvider == null || detailComp == null || biomeComp?.Definition == null ||
+            if (storageProvider == null || shapeProvider == null || detailComp == null || biomeComp?.Definition == null ||
                 _shapeOuterRadiusProp == null || _shapeRadiusProp == null || _shapeCenterProp == null || _shapeSampleMethod == null)
                 continue;
 
@@ -671,11 +980,11 @@ internal static class CoopClientOreSync
             if (planetLocalPos.LengthSquared() > (double)outerLimit * outerLimit)
                 continue;
 
-            SyncSinglePlanet(
+            committedTotal += SyncSinglePlanetBudgeted(
                 gen,
                 planet,
                 planetEntity,
-                storageProvider!,
+                storageProvider,
                 shapeProvider,
                 detailComp,
                 biomeComp.Definition,
@@ -685,11 +994,15 @@ internal static class CoopClientOreSync
                 planetLocalPos,
                 enterRadius,
                 exitRadius,
+                commitStartTicks,
+                MaxCommitSectorsPerTick - committedTotal,
                 log);
         }
+
+        CoopPerfDiagnostics.RecordDurationTicks(PerfMetricKind.OreSyncCommitMs, commitStartTicks, "OreSyncCommit");
     }
 
-    private static void SyncSinglePlanet(
+    private static int SyncSinglePlanetBudgeted(
         long sessionGen,
         VoxelPlanetComponent planet,
         Entity planetEntity,
@@ -703,221 +1016,298 @@ internal static class CoopClientOreSync
         Vector3D playerPlanetLocalPos,
         double enterRadius,
         double exitRadius,
+        long totalBudgetStartTicks,
+        int remainingSectorSlots,
         Action<string> log)
     {
-        var key = (sessionGen, planetEntity.GetHashCode());
+        int planetHash = planetEntity.GetHashCode();
+        var key = (sessionGen, planetHash);
         PlanetSyncState state;
         lock (_stateLock)
         {
             if (!_planetStates.TryGetValue(key, out state!))
             {
-                state = new PlanetSyncState { SessionGen = sessionGen };
+                state = new PlanetSyncState { SessionGen = sessionGen, PlanetSeed = planet.Seed };
                 _planetStates[key] = state;
             }
         }
 
+        int committedCount = 0;
         lock (state.SyncRoot)
         {
+            long nowTicks = Stopwatch.GetTimestamp();
+            if (state.BackoffUntilTicks > nowTicks)
+                return 0;
+
             object? provider = GetCompositionProvider(detailComp);
             if (provider == null)
-                return;
+                return 0;
 
-            if (state.SectorStorage == null)
+            try
             {
-                PlanetEnvironmentDataComponent? envDataComp = planetEntity.TryGet<PlanetEnvironmentDataComponent>();
-                ImmutableArray<SurfaceBiomeEnvironmentDefinition> surfEnvs =
-                    envDataComp?.EnvironmentData?.SurfaceEnvironments ?? ImmutableArray<SurfaceBiomeEnvironmentDefinition>.Empty;
-                ImmutableArray<UndergroundBiomeEnvironmentDefinition> underEnvs =
-                    envDataComp?.EnvironmentData?.UndergroundEnvironments ?? ImmutableArray<UndergroundBiomeEnvironmentDefinition>.Empty;
-
-                object spawner = Activator.CreateInstance(_envSpawnerImplType!, new object[] { surfEnvs, underEnvs })!;
-                bool useEnvItems = !surfEnvs.IsEmpty || !underEnvs.IsEmpty;
-                Func<bool> isSyncLoading = static () => true;
-                object sectorStorage = _sectorStorageCtor!.Invoke(new object?[]
+                if (state.SectorStorage == null)
                 {
-                    planet.Seed,
-                    planetWorldTransform,
-                    spawner,
-                    planetStorageProvider,
-                    biomeMapDef,
-                    false, // buildSectorsAsync = false
-                    useEnvItems,
-                    isSyncLoading,
-                    null, // getDependenciesData only needed if InitializeSector is called
-                    planet.Generator?.Version
-                });
-                _storageOreConfigProp!.SetValue(sectorStorage, oreConfig);
+                    ImmutableArray<SurfaceBiomeEnvironmentDefinition> surfEnvs = ImmutableArray<SurfaceBiomeEnvironmentDefinition>.Empty;
+                    ImmutableArray<UndergroundBiomeEnvironmentDefinition> underEnvs = ImmutableArray<UndergroundBiomeEnvironmentDefinition>.Empty;
 
-                float shapeRadius = (float)_shapeRadiusProp!.GetValue(shapeProvider)!;
-                state.SectorStorage = sectorStorage;
-                state.SurfaceLayer = _storageSurfaceField!.GetValue(sectorStorage);
-                state.FaceSize = envConfig.FaceSize;
-                state.SectorSize = (float)_helpersGetSectorSizeMethod!.Invoke(null, new object[] { shapeRadius, envConfig.FaceSize })!;
-                state.SizeRatio = Math.Max(1, (int)(state.FaceSize / state.SectorSize));
-            }
-
-            if (state.SurfaceLayer == null)
-                return;
-
-            Vector3 localF = (Vector3)playerPlanetLocalPos;
-            object?[] sampleArgs = new object?[] { localF, 0, default(SampledPlanetPosition) };
-            _shapeSampleMethod!.Invoke(shapeProvider, sampleArgs);
-            if (sampleArgs[2] is not SampledPlanetPosition spp)
-                return;
-            RelativeTransform surfTransform = new RelativeTransform(spp.SurfacePosition, Quaternion.Identity);
-            object?[] clipArgs = new object?[] { surfTransform, default(Vector2D) };
-            object? centerClipmap = _layerComputeTargetClipmapMethod!.Invoke(state.SurfaceLayer, clipArgs);
-            if (centerClipmap == null || clipArgs[1] is not Vector2D texCoords)
-                return;
-
-            object centerSectorId = _clipmapGetCellIdMethod!.Invoke(centerClipmap, new object[] { texCoords })!;
-            byte centerFace = (byte)_sectorIdFaceProp!.GetValue(centerSectorId)!;
-            Vector2I centerOffset = (Vector2I)_sectorIdOffsetProp!.GetValue(centerSectorId)!;
-
-            // Collect height ranges to know which underground layers lie near player radius
-            var targetLayers = new List<int>(4) { 0 };
-            if (_storageHeightRangesProp?.GetValue(state.SectorStorage) is IEnumerable heightRanges)
-            {
-                float playerRadial = localF.Length();
-                int layerIdx = 0;
-                FieldInfo? minField = null;
-                FieldInfo? maxField = null;
-                foreach (object? rangeObj in heightRanges)
-                {
-                    if (layerIdx > 0 && rangeObj != null)
+                    object spawner = Activator.CreateInstance(_envSpawnerImplType!, new object[] { surfEnvs, underEnvs })!;
+                    Func<bool> isSyncLoading = static () => false;
+                    object sectorStorage = _sectorStorageCtor!.Invoke(new object?[]
                     {
-                        minField ??= rangeObj.GetType().GetField("Min", BindingFlags.Public | BindingFlags.Instance);
-                        maxField ??= rangeObj.GetType().GetField("Max", BindingFlags.Public | BindingFlags.Instance);
-                        if (minField?.GetValue(rangeObj) is float minR && maxField?.GetValue(rangeObj) is float maxR &&
-                            playerRadial + enterRadius >= minR && playerRadial - enterRadius <= maxR)
+                        planet.Seed,
+                        planetWorldTransform,
+                        spawner,
+                        planetStorageProvider,
+                        biomeMapDef,
+                        false, // buildSectorsAsync = false inside background worker only
+                        false, // usePlanetEnvironmentEntities = false (we only need ore deposits, skip flora items)
+                        isSyncLoading,
+                        _nullDepsCallbackDelegate,
+                        planet.Generator?.Version
+                    });
+                    _storageOreConfigProp!.SetValue(sectorStorage, oreConfig);
+
+                    float shapeRadius = (float)_shapeRadiusProp!.GetValue(shapeProvider)!;
+                    state.SectorStorage = sectorStorage;
+                    state.SurfaceLayer = _storageSurfaceField!.GetValue(sectorStorage);
+                    state.FaceSize = envConfig.FaceSize;
+                    state.SectorSize = (float)_helpersGetSectorSizeMethod!.Invoke(null, new object[] { shapeRadius, envConfig.FaceSize })!;
+                    state.SizeRatio = Math.Max(1, (int)(state.FaceSize / state.SectorSize));
+                }
+
+                if (state.SurfaceLayer == null)
+                    return 0;
+
+                bool modified = false;
+
+                // 1. Drain completed background preparations for this planet within the shared commit budget
+                var deferred = new List<PreparedSectorResult>();
+                while (_completedPrepQueue.TryDequeue(out PreparedSectorResult? prep))
+                {
+                    if (prep.SessionGen != sessionGen)
+                        continue;
+
+                    if (prep.PlanetHash != planetHash)
+                    {
+                        deferred.Add(prep);
+                        continue;
+                    }
+
+                    if (prep.Failed)
+                    {
+                        state.ConsecutiveFailures++;
+                        if (state.ConsecutiveFailures >= MaxConsecutivePlanetFailures)
                         {
-                            targetLayers.Add(layerIdx);
+                            state.BackoffUntilTicks = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 30;
+                            log($"[OreSync] Backing off planet {planet.Seed} for 30s after {state.ConsecutiveFailures} failures.");
                         }
+                        continue;
                     }
-                    layerIdx++;
-                }
-            }
 
-            bool modified = false;
-            Vector3 shapeCenter = (Vector3)_shapeCenterProp!.GetValue(shapeProvider)!;
-            int generatedThisTick = 0;
-
-            foreach (int layerIdx in targetLayers)
-            {
-                for (int dx = -1; dx <= 1; dx++)
-                {
-                    for (int dy = -1; dy <= 1; dy++)
+                    state.ConsecutiveFailures = 0;
+                    if (!state.LoadedSectors.ContainsKey(prep.PackedSectorId) &&
+                        remainingSectorSlots > 0 &&
+                        CoopPerfDiagnostics.TicksToMs(Stopwatch.GetTimestamp() - totalBudgetStartTicks) < CommitBudgetMs)
                     {
-                        if (generatedThisTick >= MaxSectorsPerSyncPass)
-                            break;
-
-                        object relOffsetId = _sectorIdCtor!.Invoke(new object[] { new Vector2I(dx, dy), centerFace, layerIdx });
-                        object neighborId = _helpersGetNeighborSectorMethod!.Invoke(null, new object[] { relOffsetId, centerOffset, state.SizeRatio })!;
-                        long packedId = (long)_helpersConvertCellIdMethod!.Invoke(null, new object[] { neighborId })!;
-                        if (state.LoadedSectors.ContainsKey(packedId))
-                            continue;
-
-                        BoundingBox2 projRange = (BoundingBox2)_helpersGetSectorProjRangeMethod!.Invoke(null, new object[] { neighborId, state.SectorSize, state.FaceSize })!;
-                        byte nFace = (byte)_sectorIdFaceProp!.GetValue(neighborId)!;
-                        Vector2 sphereDir = new Vector2((projRange.Min.X + projRange.Max.X) * 0.5f, (projRange.Min.Y + projRange.Max.Y) * 0.5f);
-                        Vector3 approxCenterLocal = CubemapCoordinates.GetSpherePositionFromProjection<Vector3, Vector2, float>((CubemapFace)nFace, sphereDir, spp.SurfaceDistance);
-                        Vector3D approxWorld = WorldTransform.Transform((Vector3D)approxCenterLocal, in planetWorldTransform);
-                        if (Vector3D.DistanceSquared(in approxWorld, WorldTransform.Transform(playerPlanetLocalPos, in planetWorldTransform)) > (enterRadius + state.SectorSize) * (enterRadius + state.SectorSize))
-                            continue;
-
-                        var entry = new SectorDepositEntry { ApproximateWorldCenter = approxCenterLocal };
-                        GenerateSectorOresIntoComposition(planet, state.SectorStorage!, neighborId, projRange, shapeCenter, provider, entry);
-                        state.LoadedSectors[packedId] = entry;
-                        generatedThisTick++;
-                        if (entry.CompositeDepositBoxes.Count > 0)
-                            modified = true;
-                    }
-                }
-            }
-
-            // Dematerialize out-of-range sectors with hysteresis
-            if (state.LoadedSectors.Count > 0)
-            {
-                double maxDistSq = (exitRadius + state.SectorSize) * (exitRadius + state.SectorSize);
-                var toUnload = new List<long>();
-                foreach (var kv in state.LoadedSectors)
-                {
-                    if (Vector3D.DistanceSquared((Vector3D)kv.Value.ApproximateWorldCenter, playerPlanetLocalPos) > maxDistSq)
-                    {
-                        toUnload.Add(kv.Key);
-                    }
-                }
-
-                foreach (long sectorKey in toUnload)
-                {
-                    if (state.LoadedSectors.TryGetValue(sectorKey, out SectorDepositEntry? oldEntry))
-                    {
-                        foreach (object cddBox in oldEntry.CompositeDepositBoxes)
+                        if (CommitPreparedSector(state, prep.PackedSectorId, prep.ApproxCenterLocal, prep.Deposits, provider))
                         {
-                            _cddIntentField!.SetValue(cddBox, _intentRemoveBoxed!);
-                            _compRemoveDepositMethod!.Invoke(provider, new object[] { cddBox });
                             modified = true;
                         }
-                        state.LoadedSectors.Remove(sectorKey);
+                        committedCount++;
+                        remainingSectorSlots--;
                     }
                 }
-            }
+                foreach (PreparedSectorResult d in deferred) _completedPrepQueue.Enqueue(d);
 
-            if (modified)
+                // 2. Sample player surface sector & enqueue missing sectors (skip neighbor scan if cell/range unchanged)
+                Vector3 localF = (Vector3)playerPlanetLocalPos;
+                object?[] sampleArgs = new object?[] { localF, 0, default(SampledPlanetPosition) };
+                _shapeSampleMethod!.Invoke(shapeProvider, sampleArgs);
+                if (sampleArgs[2] is SampledPlanetPosition spp)
+                {
+                    RelativeTransform surfTransform = new RelativeTransform(spp.SurfacePosition, Quaternion.Identity);
+                    object?[] clipArgs = new object?[] { surfTransform, default(Vector2D) };
+                    object? centerClipmap = _layerComputeTargetClipmapMethod!.Invoke(state.SurfaceLayer, clipArgs);
+                    if (centerClipmap != null && clipArgs[1] is Vector2D texCoords)
+                    {
+                        object centerSectorId = _clipmapGetCellIdMethod!.Invoke(centerClipmap, new object[] { texCoords })!;
+                        byte centerFace = (byte)_sectorIdFaceProp!.GetValue(centerSectorId)!;
+                        Vector2I centerOffset = (Vector2I)_sectorIdOffsetProp!.GetValue(centerSectorId)!;
+
+                        bool cellChanged = centerFace != state.LastCenterFace || centerOffset != state.LastCenterOffset || Math.Abs(enterRadius - state.LastEnterRadius) > 50.0;
+                        if (cellChanged)
+                        {
+                            state.LastCenterFace = centerFace;
+                            state.LastCenterOffset = centerOffset;
+                            state.LastEnterRadius = enterRadius;
+
+                            var targetLayers = new List<int>(4) { 0 };
+                            if (_storageHeightRangesProp?.GetValue(state.SectorStorage) is IEnumerable heightRanges)
+                            {
+                                float playerRadial = localF.Length();
+                                int layerIdx = 0;
+                                FieldInfo? minField = null;
+                                FieldInfo? maxField = null;
+                                foreach (object? rangeObj in heightRanges)
+                                {
+                                    if (layerIdx > 0 && rangeObj != null)
+                                    {
+                                        minField ??= rangeObj.GetType().GetField("Min", BindingFlags.Public | BindingFlags.Instance);
+                                        maxField ??= rangeObj.GetType().GetField("Max", BindingFlags.Public | BindingFlags.Instance);
+                                        if (minField?.GetValue(rangeObj) is float minR && maxField?.GetValue(rangeObj) is float maxR &&
+                                            playerRadial + enterRadius >= minR && playerRadial - enterRadius <= maxR)
+                                        {
+                                            targetLayers.Add(layerIdx);
+                                        }
+                                    }
+                                    layerIdx++;
+                                }
+                            }
+
+                            Vector3 shapeCenter = (Vector3)_shapeCenterProp!.GetValue(shapeProvider)!;
+                            double maxEnterDistSq = (enterRadius + state.SectorSize) * (enterRadius + state.SectorSize);
+
+                            // Prioritize center cell first, then surrounding cells sorted by distance
+                            var candidates = new List<SectorPrepRequest>(16);
+                            foreach (int layerIdx in targetLayers)
+                            {
+                                for (int dx = -1; dx <= 1; dx++)
+                                {
+                                    for (int dy = -1; dy <= 1; dy++)
+                                    {
+                                        object relOffsetId = _sectorIdCtor!.Invoke(new object[] { new Vector2I(dx, dy), centerFace, layerIdx });
+                                        object neighborId = _helpersGetNeighborSectorMethod!.Invoke(null, new object[] { relOffsetId, centerOffset, state.SizeRatio })!;
+                                        long packedId = (long)_helpersConvertCellIdMethod!.Invoke(null, new object[] { neighborId })!;
+                                        if (state.LoadedSectors.ContainsKey(packedId))
+                                            continue;
+
+                                        BoundingBox2 projRange = (BoundingBox2)_helpersGetSectorProjRangeMethod!.Invoke(null, new object[] { neighborId, state.SectorSize, state.FaceSize })!;
+                                        byte nFace = (byte)_sectorIdFaceProp!.GetValue(neighborId)!;
+                                        Vector2 sphereDir = new Vector2((projRange.Min.X + projRange.Max.X) * 0.5f, (projRange.Min.Y + projRange.Max.Y) * 0.5f);
+                                        Vector3 approxCenterLocal = CubemapCoordinates.GetSpherePositionFromProjection<Vector3, Vector2, float>((CubemapFace)nFace, sphereDir, spp.SurfaceDistance);
+                                        double dSq = Vector3D.DistanceSquared((Vector3D)approxCenterLocal, playerPlanetLocalPos);
+                                        if (dSq > maxEnterDistSq)
+                                            continue;
+
+                                        candidates.Add(new SectorPrepRequest
+                                        {
+                                            SessionGen = sessionGen,
+                                            PlanetHash = planetHash,
+                                            PlanetSeed = planet.Seed,
+                                            PackedSectorId = packedId,
+                                            SectorStorage = state.SectorStorage!,
+                                            SectorId = neighborId,
+                                            ProjRange = projRange,
+                                            ShapeCenter = shapeCenter,
+                                            ApproxCenterLocal = approxCenterLocal,
+                                            DistSq = dSq
+                                        });
+                                    }
+                                }
+                            }
+
+                            candidates.Sort((a, b) => a.DistSq.CompareTo(b.DistSq));
+                            foreach (SectorPrepRequest cand in candidates)
+                            {
+                                if (TryGetCachedSector(cand.PlanetSeed, cand.PackedSectorId, out OreDepositSpec[] cachedSpecs))
+                                {
+                                    if (remainingSectorSlots > 0 &&
+                                        CoopPerfDiagnostics.TicksToMs(Stopwatch.GetTimestamp() - totalBudgetStartTicks) < CommitBudgetMs)
+                                    {
+                                        if (CommitPreparedSector(state, cand.PackedSectorId, cand.ApproxCenterLocal, cachedSpecs, provider))
+                                            modified = true;
+                                        committedCount++;
+                                        remainingSectorSlots--;
+                                    }
+                                }
+                                else
+                                {
+                                    EnqueueSectorPrep(cand);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Budgeted unload of out-of-range sectors with hysteresis
+                if (state.LoadedSectors.Count > 0 &&
+                    CoopPerfDiagnostics.TicksToMs(Stopwatch.GetTimestamp() - totalBudgetStartTicks) < CommitBudgetMs)
+                {
+                    long unloadStart = Stopwatch.GetTimestamp();
+                    double maxDistSq = (exitRadius + state.SectorSize) * (exitRadius + state.SectorSize);
+                    int unloaded = 0;
+                    var toUnload = new List<long>(MaxUnloadSectorsPerTick);
+                    foreach (var kv in state.LoadedSectors)
+                    {
+                        if (Vector3D.DistanceSquared((Vector3D)kv.Value.ApproximateWorldCenter, playerPlanetLocalPos) > maxDistSq)
+                        {
+                            toUnload.Add(kv.Key);
+                            if (toUnload.Count >= MaxUnloadSectorsPerTick)
+                                break;
+                        }
+                    }
+
+                    foreach (long sectorKey in toUnload)
+                    {
+                        if (state.LoadedSectors.TryGetValue(sectorKey, out SectorDepositEntry? oldEntry))
+                        {
+                            foreach (object cddBox in oldEntry.CompositeDepositBoxes)
+                            {
+                                _cddIntentField!.SetValue(cddBox, _intentRemoveBoxed!);
+                                _compRemoveDepositMethod!.Invoke(provider, new object[] { cddBox });
+                                modified = true;
+                            }
+                            state.LoadedSectors.Remove(sectorKey);
+                            unloaded++;
+                        }
+                    }
+                    if (unloaded > 0)
+                    {
+                        CoopPerfDiagnostics.RecordDurationTicks(PerfMetricKind.OreSyncUnloadMs, unloadStart);
+                    }
+                }
+
+                if (modified)
+                {
+                    planetEntity.Data.GetWritePtr<WaitingCompositeData>().ActionsInQueue++;
+                    detailComp.ForceSignalCheckPoint();
+                }
+            }
+            catch (Exception ex)
             {
-                planetEntity.Data.GetWritePtr<WaitingCompositeData>().ActionsInQueue++;
-                detailComp.ForceSignalCheckPoint();
+                state.ConsecutiveFailures++;
+                if (state.ConsecutiveFailures >= MaxConsecutivePlanetFailures)
+                {
+                    state.BackoffUntilTicks = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 30;
+                    log($"[OreSync] Planet {planet.Seed} hit {state.ConsecutiveFailures} consecutive errors; backing off 30s: {ex.Message}");
+                }
+                throw;
             }
         }
+        return committedCount;
     }
 
-    private static void GenerateSectorOresIntoComposition(
-        VoxelPlanetComponent planet,
-        object sectorStorage,
-        object sectorId,
-        BoundingBox2 projRange,
-        Vector3 shapeCenter,
-        object compositionProvider,
-        SectorDepositEntry entry)
+    private static bool CommitPreparedSector(
+        PlanetSyncState state,
+        long packedId,
+        Vector3 approxCenterLocal,
+        OreDepositSpec[] specs,
+        object compositionProvider)
     {
-        object sizeEstimator = Activator.CreateInstance(_sizeEstimatorDataType!, nonPublic: true)!;
-        Action<Vector2I> onCleanUp = static _ => { };
-        object builder = _sectorBuilderCtor!.Invoke(new object?[]
+        var entry = new SectorDepositEntry { ApproximateWorldCenter = approxCenterLocal };
+        bool addedAny = false;
+        for (int i = 0; i < specs.Length; i++)
         {
-            sectorId,
-            projRange,
-            (long)planet.Seed,
-            sectorStorage,
-            sizeEstimator,
-            onCleanUp,
-            null
-        });
-
-        try
-        {
-            if (_builderOresProp!.GetValue(builder) is IEnumerable ores)
+            OreDepositSpec spec = specs[i];
+            if (TryCreateCompositeDepositData(spec.DepositCenter, spec.Radius, spec.Material, out _, out object? cddBox) && cddBox != null)
             {
-                foreach (object? oreObj in ores)
-                {
-                    if (oreObj == null) continue;
-                    Vector3 pos = (Vector3)_orePositionField!.GetValue(oreObj)!;
-                    float radius = (float)_oreRadiusField!.GetValue(oreObj)!;
-                    VoxelMaterialDefinition? mat = _oreMaterialField!.GetValue(oreObj) as VoxelMaterialDefinition;
-                    if (mat == null || radius <= 0f) continue;
-
-                    Vector3 depositCenter = shapeCenter + pos;
-                    if (TryCreateCompositeDepositData(depositCenter, radius, mat, out _, out object? cddBox) && cddBox != null)
-                    {
-                        _compAddDepositMethod!.Invoke(compositionProvider, new[] { cddBox });
-                        entry.CompositeDepositBoxes.Add(cddBox);
-                    }
-                }
+                _compAddDepositMethod!.Invoke(compositionProvider, new[] { cddBox });
+                entry.CompositeDepositBoxes.Add(cddBox);
+                addedAny = true;
             }
         }
-        finally
-        {
-            _builderDisposeMethod?.Invoke(builder, null);
-        }
+        state.LoadedSectors[packedId] = entry;
+        return addedAny;
     }
 
     internal static ClientOreDiagnosticsSnapshot CaptureAndMaybeLogDiagnostics(
@@ -927,6 +1317,9 @@ internal static class CoopClientOreSync
         CoopConfig config,
         Action<string> log)
     {
+        if (!config.EnableOreDiagnostics)
+            return default;
+
         int hudCount = 0;
         bool hasTag = false;
         bool detEnabled = false;
@@ -1026,7 +1419,7 @@ internal static class CoopClientOreSync
             HasGpsCamera: hasCam,
             HasGpsController: hasCtrl);
 
-        if (config.EnableOreDiagnostics && (!_lastDiagSnapshot.HasValue || !_lastDiagSnapshot.Value.Equals(snap)))
+        if (!_lastDiagSnapshot.HasValue || !_lastDiagSnapshot.Value.Equals(snap))
         {
             _lastDiagSnapshot = snap;
             log(snap.ToDiagnosticString());
