@@ -196,9 +196,10 @@ internal static class CoopClientOreSync
 
     private static Type? _sectorIdType;
     private static ConstructorInfo? _sectorIdCtor;
-    private static PropertyInfo? _sectorIdFaceProp;
-    private static PropertyInfo? _sectorIdOffsetProp;
-    private static PropertyInfo? _sectorIdLayerProp;
+    private static Func<object, byte>? _sectorIdFaceGetter;
+    private static Func<object, Vector2I>? _sectorIdOffsetGetter;
+    private static Func<object, int>? _sectorIdLayerGetter;
+    private static bool _reflectionFailureLogged;
 
     private static Type? _sectorBuilderType;
     private static ConstructorInfo? _sectorBuilderCtor;
@@ -400,9 +401,9 @@ internal static class CoopClientOreSync
                 _helpersConvertCellIdMethod = _sectorHelpersType.GetMethod("ConvertCellId", anyStatic);
 
                 _sectorIdCtor = _sectorIdType.GetConstructor(anyInst, null, new[] { typeof(Vector2I), typeof(byte), typeof(int) }, null);
-                _sectorIdFaceProp = _sectorIdType.GetProperty("FaceIndex", anyInst);
-                _sectorIdOffsetProp = _sectorIdType.GetProperty("SectorOffset", anyInst);
-                _sectorIdLayerProp = _sectorIdType.GetProperty("Layer", anyInst);
+                _sectorIdFaceGetter = BuildMemberGetter<byte>(_sectorIdType, "FaceIndex");
+                _sectorIdOffsetGetter = BuildMemberGetter<Vector2I>(_sectorIdType, "SectorOffset");
+                _sectorIdLayerGetter = BuildMemberGetter<int>(_sectorIdType, "Layer");
 
                 _sectorBuilderCtor = _sectorBuilderType.GetConstructors(anyInst)[0];
                 _builderOresProp = _sectorBuilderType.GetProperty("Ores", anyInst);
@@ -420,18 +421,24 @@ internal static class CoopClientOreSync
                 _envSpawnerImplType = BuildDynamicSpawnerType(voxelAsm, iEnvSpawnerType);
 
                 _reflectionReady = _planetSharingInProcessProp != null && (_planetStorageProp != null || _planetProviderProp != null) &&
+                    _shapeSampleMethod != null && _shapeRadiusProp != null && _shapeCenterProp != null &&
                     _compAddDepositMethod != null && _compRemoveDepositMethod != null &&
                     _sectorStorageCtor != null && _storageOreConfigProp != null && _storageSurfaceField != null &&
                     _layerComputeTargetClipmapMethod != null && _clipmapGetCellIdMethod != null &&
                     _helpersGetSectorSizeMethod != null && _helpersGetSectorProjRangeMethod != null &&
                     _helpersGetNeighborSectorMethod != null && _helpersConvertCellIdMethod != null &&
-                    _sectorIdCtor != null && _sectorBuilderCtor != null && _builderOresProp != null &&
+                    _sectorIdCtor != null && _sectorIdFaceGetter != null && _sectorIdOffsetGetter != null && _sectorIdLayerGetter != null &&
+                    _sectorBuilderCtor != null && _builderOresProp != null && _builderGenerationTaskProp != null && _builderDisposeMethod != null &&
                     _orePositionField != null && _oreRadiusField != null && _oreMaterialField != null &&
-                    _envSpawnerImplType != null;
+                    _nullDepsCallbackDelegate != null && _envSpawnerImplType != null;
 
                 if (!_reflectionReady)
                 {
-                    log?.Invoke("[OreSync] Incomplete VRage.Voxels reflection binding.");
+                    if (!_reflectionFailureLogged)
+                    {
+                        _reflectionFailureLogged = true;
+                        log?.Invoke("[OreSync] Incomplete VRage.Voxels reflection binding; client ore sync disabled for this build.");
+                    }
                 }
                 return _reflectionReady;
             }
@@ -1136,8 +1143,8 @@ internal static class CoopClientOreSync
                     if (centerClipmap != null && clipArgs[1] is Vector2D texCoords)
                     {
                         object centerSectorId = _clipmapGetCellIdMethod!.Invoke(centerClipmap, new object[] { texCoords })!;
-                        byte centerFace = (byte)_sectorIdFaceProp!.GetValue(centerSectorId)!;
-                        Vector2I centerOffset = (Vector2I)_sectorIdOffsetProp!.GetValue(centerSectorId)!;
+                        byte centerFace = _sectorIdFaceGetter!(centerSectorId);
+                        Vector2I centerOffset = _sectorIdOffsetGetter!(centerSectorId);
 
                         bool cellChanged = centerFace != state.LastCenterFace || centerOffset != state.LastCenterOffset || Math.Abs(enterRadius - state.LastEnterRadius) > 50.0;
                         if (cellChanged)
@@ -1187,7 +1194,7 @@ internal static class CoopClientOreSync
                                             continue;
 
                                         BoundingBox2 projRange = (BoundingBox2)_helpersGetSectorProjRangeMethod!.Invoke(null, new object[] { neighborId, state.SectorSize, state.FaceSize })!;
-                                        byte nFace = (byte)_sectorIdFaceProp!.GetValue(neighborId)!;
+                                        byte nFace = _sectorIdFaceGetter!(neighborId);
                                         Vector2 sphereDir = new Vector2((projRange.Min.X + projRange.Max.X) * 0.5f, (projRange.Min.Y + projRange.Max.Y) * 0.5f);
                                         Vector3 approxCenterLocal = CubemapCoordinates.GetSpherePositionFromProjection<Vector3, Vector2, float>((CubemapFace)nFace, sphereDir, spp.SurfaceDistance);
                                         double dSq = Vector3D.DistanceSquared((Vector3D)approxCenterLocal, playerPlanetLocalPos);
@@ -1431,5 +1438,93 @@ internal static class CoopClientOreSync
         }
 
         return snap;
+    }
+
+    /// <summary>
+    /// Compiles a fast typed getter for either a field or a property on a struct/class boxed as object.
+    /// Returns null if the member is missing or its type does not match <typeparamref name="T"/>.
+    /// </summary>
+    private static Func<object, T>? BuildMemberGetter<T>(Type targetType, string memberName)
+    {
+        const BindingFlags anyInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        ParameterExpression objParam = Expression.Parameter(typeof(object), "instance");
+        Expression typedInstance = targetType.IsValueType
+            ? Expression.Unbox(objParam, targetType)
+            : Expression.Convert(objParam, targetType);
+
+        FieldInfo? field = targetType.GetField(memberName, anyInst);
+        if (field != null)
+        {
+            if (field.FieldType != typeof(T))
+                return null;
+            return Expression.Lambda<Func<object, T>>(Expression.Field(typedInstance, field), objParam).Compile();
+        }
+
+        PropertyInfo? prop = targetType.GetProperty(memberName, anyInst);
+        if (prop != null && prop.CanRead)
+        {
+            if (prop.PropertyType != typeof(T))
+                return null;
+            return Expression.Lambda<Func<object, T>>(Expression.Property(typedInstance, prop), objParam).Compile();
+        }
+
+        return null;
+    }
+
+    internal static bool VerifyReflectionReadinessForTest(Action<string>? log = null)
+    {
+        return EnsureReflectionInit(log);
+    }
+
+    internal static bool TryCreateAndReadSectorIdForTest(
+        Vector2I offset,
+        byte faceIndex,
+        int layer,
+        out byte outFace,
+        out Vector2I outOffset,
+        out int outLayer,
+        out long packedNeighborId)
+    {
+        outFace = 0;
+        outOffset = default;
+        outLayer = 0;
+        packedNeighborId = 0;
+
+        if (!EnsureReflectionInit(null) || _sectorIdCtor == null || _sectorIdFaceGetter == null ||
+            _sectorIdOffsetGetter == null || _sectorIdLayerGetter == null ||
+            _helpersGetNeighborSectorMethod == null || _helpersConvertCellIdMethod == null)
+        {
+            return false;
+        }
+
+        object sectorId = _sectorIdCtor.Invoke(new object[] { offset, faceIndex, layer });
+        outFace = _sectorIdFaceGetter(sectorId);
+        outOffset = _sectorIdOffsetGetter(sectorId);
+        outLayer = _sectorIdLayerGetter(sectorId);
+
+        object relOffset = _sectorIdCtor.Invoke(new object[] { new Vector2I(1, 0), outFace, outLayer });
+        object neighbor = _helpersGetNeighborSectorMethod.Invoke(null, new object[] { relOffset, outOffset, 4 })!;
+        packedNeighborId = (long)_helpersConvertCellIdMethod.Invoke(null, new object[] { neighbor })!;
+        return true;
+    }
+
+    internal static bool CheckReadinessWithMissingMemberForTest()
+    {
+        if (!EnsureReflectionInit(null))
+            return false;
+
+        var saved = _sectorIdFaceGetter;
+        try
+        {
+            _sectorIdFaceGetter = null;
+            _reflectionReady = _sectorIdFaceGetter != null && _sectorIdOffsetGetter != null && _sectorIdLayerGetter != null;
+            return _reflectionReady;
+        }
+        finally
+        {
+            _sectorIdFaceGetter = saved;
+            _reflectionReady = false;
+            EnsureReflectionInit(null);
+        }
     }
 }

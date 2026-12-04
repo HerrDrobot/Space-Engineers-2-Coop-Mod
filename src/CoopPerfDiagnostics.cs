@@ -23,7 +23,10 @@ internal enum PerfMetricKind
     PumpReadCopyMs = 12,
     PumpProcessMs = 13,
     PumpOldestAgeMs = 14,
-    PumpMaxSinglePacketMs = 15
+    PumpMaxSinglePacketMs = 15,
+    MotionArrivalGapMs = 16,
+    PoseCorrectionDistM = 17,
+    PoseCorrectionAngleDeg = 18
 }
 
 internal readonly record struct PerfSummarySnapshot(
@@ -48,7 +51,7 @@ internal readonly record struct StallTraceEntry(
 /// </summary>
 internal static class CoopPerfDiagnostics
 {
-    private const int MetricCount = 16;
+    private const int MetricCount = 19;
     private const int RingCapacity = 256;
     private const int StallRingCapacity = 64;
     private const double DefaultStallThresholdMs = 50.0;
@@ -79,6 +82,7 @@ internal static class CoopPerfDiagnostics
     // Input / ControlData state tracking (monotonic clock domain)
     private static long _lastInputSampleTicks;
     private static bool _lastMoveNeutral = true;
+    private static long _lastMotionArrivalTicks;
     private static long _stallCountTotal;
 
     public static bool Enabled
@@ -116,6 +120,7 @@ internal static class CoopPerfDiagnostics
             _stallWriteIdx = 0;
             _stallCount = 0;
         }
+        _lastMotionArrivalTicks = 0;
         Interlocked.Exchange(ref _stallCountTotal, 0);
         Volatile.Write(ref _pendingNetworkPackets, 0);
         Volatile.Write(ref _lastTickTimestamp, 0);
@@ -250,6 +255,26 @@ internal static class CoopPerfDiagnostics
         return new PerfSummarySnapshot(n, p50, p95, p99, max);
     }
 
+    public static void RecordMotionArrivalAndPoseDelta(double correctionDistMeters, double correctionAngleDeg, long nowTicks)
+    {
+        if (!_enabled)
+            return;
+
+        long prev = Interlocked.Exchange(ref _lastMotionArrivalTicks, nowTicks);
+        if (prev != 0 && nowTicks > prev)
+        {
+            RecordSample(PerfMetricKind.MotionArrivalGapMs, TicksToMs(nowTicks - prev));
+        }
+        if (correctionDistMeters >= 0)
+        {
+            RecordSample(PerfMetricKind.PoseCorrectionDistM, correctionDistMeters);
+        }
+        if (correctionAngleDeg >= 0)
+        {
+            RecordSample(PerfMetricKind.PoseCorrectionAngleDeg, correctionAngleDeg);
+        }
+    }
+
     public static void RecordPacketPumpRun(in PacketPumpRunReport report)
     {
         SetPendingNetworkPackets(report.QueuedPacketsRemaining);
@@ -295,9 +320,12 @@ internal static class CoopPerfDiagnostics
         PerfSummarySnapshot netProc = GetSummary(PerfMetricKind.NetProcessFromRemoteMs);
         PerfSummarySnapshot netSingle = GetSummary(PerfMetricKind.PumpMaxSinglePacketMs);
         PerfSummarySnapshot netAge = GetSummary(PerfMetricKind.PumpOldestAgeMs);
+        PerfSummarySnapshot motionGap = GetSummary(PerfMetricKind.MotionArrivalGapMs);
+        PerfSummarySnapshot poseDist = GetSummary(PerfMetricKind.PoseCorrectionDistM);
+        PerfSummarySnapshot poseAng = GetSummary(PerfMetricKind.PoseCorrectionAngleDeg);
         PerfSummarySnapshot ctrlAge = GetSummary(PerfMetricKind.ControlStateAgeMs);
 
-        var sb = new StringBuilder(384);
+        var sb = new StringBuilder(448);
         sb.Append($"[PerfDiag] Stalls={Interlocked.Read(ref _stallCountTotal)} NetPending={PendingNetworkPackets} ");
         sb.Append($"PumpGap(p95={gap.P95:F1}/max={gap.Max:F1}ms) ");
         sb.Append($"DCSWait(p95={dcsWait.P95:F1}/max={dcsWait.Max:F1}ms) ");
@@ -305,6 +333,8 @@ internal static class CoopPerfDiagnostics
         sb.Append($"OreBg(p95={oreGen.P95:F1}/max={oreGen.Max:F1}ms) ");
         sb.Append($"OreCommit(p95={oreCommit.P95:F1}/max={oreCommit.Max:F1}ms) ");
         sb.Append($"NetProc(p95={netProc.P95:F1}/max={netProc.Max:F1}ms,pktMax={netSingle.Max:F1}ms,ageMax={netAge.Max:F1}ms) ");
+        sb.Append($"MotionGap(p95={motionGap.P95:F1}/max={motionGap.Max:F1}ms) ");
+        sb.Append($"PoseDelta(max={poseDist.Max:F3}m/{poseAng.Max:F2}deg) ");
         sb.Append($"CtrlAge(p95={ctrlAge.P95:F1}/max={ctrlAge.Max:F1}ms)");
         log(sb.ToString());
     }

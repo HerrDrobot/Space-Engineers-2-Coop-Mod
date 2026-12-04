@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.7",
-    "tag":  "v2.3.7",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.7.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.7/SE2-Coop4P-Freunde-v2.3.7.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.7",
-    "zipSha256":  "47C1C8D2A767DF3F56A0624BC97CC6E337A60E3BFE3745A3178F20C09D9CBC2E",
-    "dllSha256":  "37B5BA218A1395E92ACE4F417F74FE8373092BCB21E2D00E408720913DA9C738",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.7 (Fix DispatchDataToRemote ReadyToRun inline bypass crash on grinding/unpaired entities + TaskLifetimeException in StopHandling/TransferItemAsync)",
-    "publishedAt":  "2026-12-04T21:16:40Z"
+    "version":  "2.3.8",
+    "tag":  "v2.3.8",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.8.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.8/SE2-Coop4P-Freunde-v2.3.8.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.8",
+    "zipSha256":  "03B0A3A82BEF7730B02571B74912A3B9160E73DB7D4B7F2D9C680842D31BCEE4",
+    "dllSha256":  "E80C0681C8C34D8E7E2CB3499A4C3CBEE48F350B842248CE358FB2D571163445",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.8 (Fix SectorId field binding, pairing burst log throttling, real ControlData/SampledDataBatch diagnostics)",
+    "publishedAt":  "2026-12-04T22:30:45Z"
 }

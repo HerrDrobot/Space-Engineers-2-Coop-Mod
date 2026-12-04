@@ -890,6 +890,82 @@ static class Program
         CoopStabilityPatches.DetourOopDispatchDataToRemote(uninitOopComp);
         Console.WriteLine("OutOfProcessPeerTransportSessionComponent.DispatchDataToRemote guard: OK");
 
+        // 19) Real SectorId field binding, neighbor sector calc & readiness check failure
+        if (!CoopClientOreSync.VerifyReflectionReadinessForTest(Console.WriteLine))
+        {
+            Console.WriteLine("FAIL: CoopClientOreSync.VerifyReflectionReadinessForTest returned false.");
+            return 86;
+        }
+        if (!CoopClientOreSync.TryCreateAndReadSectorIdForTest(new Vector2I(2, -3), 4, 1, out byte sFace, out Vector2I sOff, out int sLayer, out long sPacked) ||
+            sFace != 4 || sOff != new Vector2I(2, -3) || sLayer != 1 || sPacked == 0)
+        {
+            Console.WriteLine($"FAIL: SectorId field binding mismatch (face={sFace}, off={sOff}, layer={sLayer}, packed={sPacked}).");
+            return 87;
+        }
+        if (CoopClientOreSync.CheckReadinessWithMissingMemberForTest())
+        {
+            Console.WriteLine("FAIL: Readiness check should fail when SectorId FaceIndex getter is missing.");
+            return 88;
+        }
+        Console.WriteLine("CoopClientOreSync real SectorId field binding & readiness check: OK");
+
+        // 20) Real ControlData InvocationStub hook & MotionArrival/PoseDelta telemetry
+        unsafe
+        {
+            CoopPerfDiagnostics.Reset();
+            CoopPerfDiagnostics.Enabled = true;
+            var cmcType = typeof(Keen.Game2.Client.WorldObjects.Character.CharacterMovementControlComponent);
+            MethodInfo? applyStub = cmcType.GetMethod("ApplyControlData_InvocationStub", BindingFlags.NonPublic | BindingFlags.Static);
+            if (applyStub == null)
+            {
+                Console.WriteLine("FAIL: ApplyControlData_InvocationStub not found.");
+                return 89;
+            }
+            var lookOffsetType = cmcType.GetMethod("ApplyControlData", BindingFlags.NonPublic | BindingFlags.Static)!.GetParameters()[1].ParameterType.GetGenericArguments()[0];
+            byte* lookBuf = stackalloc byte[64];
+            new Span<byte>(lookBuf, 64).Clear();
+            byte dirty = 0;
+            var cd = new Keen.Game2.Simulation.WorldObjects.Movement.ControlData { Movement = new Vector3(1, 0, 0), Rotation = new Vector3(0.05f, 0, 0) };
+            byte* dummyEnt = stackalloc byte[32];
+            int* strides = stackalloc int[4] { 0, 0, 0, 0 };
+            byte** ptrBlock = stackalloc byte*[5];
+            ptrBlock[0] = (byte*)strides;
+            ptrBlock[1] = dummyEnt;
+            ptrBlock[2] = (byte*)&cd;
+            ptrBlock[3] = lookBuf;
+            ptrBlock[4] = &dirty;
+            applyStub.Invoke(null, new object?[] { (IntPtr)(ptrBlock + 1), 1, null!, null! });
+            if (CoopPerfDiagnostics.LastObservedMoveNeutral)
+            {
+                Console.WriteLine("FAIL: Non-neutral ControlData should set LastObservedMoveNeutral = false.");
+                CoopPerfDiagnostics.Enabled = false;
+                CoopPerfDiagnostics.Reset();
+                return 90;
+            }
+            cd = default;
+            applyStub.Invoke(null, new object?[] { (IntPtr)(ptrBlock + 1), 1, null!, null! });
+            if (!CoopPerfDiagnostics.LastObservedMoveNeutral || CoopPerfDiagnostics.GetSummary(PerfMetricKind.ControlStateAgeMs).SampleCount < 1)
+            {
+                Console.WriteLine("FAIL: Key-up neutral ControlData did not update telemetry.");
+                CoopPerfDiagnostics.Enabled = false;
+                CoopPerfDiagnostics.Reset();
+                return 91;
+            }
+            CoopPerfDiagnostics.RecordMotionArrivalAndPoseDelta(0.25, 1.5, System.Diagnostics.Stopwatch.GetTimestamp());
+            CoopPerfDiagnostics.RecordMotionArrivalAndPoseDelta(0.50, 2.0, System.Diagnostics.Stopwatch.GetTimestamp() + 1000);
+            if (CoopPerfDiagnostics.GetSummary(PerfMetricKind.PoseCorrectionDistM).Max < 0.49 ||
+                CoopPerfDiagnostics.GetSummary(PerfMetricKind.PoseCorrectionAngleDeg).Max < 1.99)
+            {
+                Console.WriteLine("FAIL: MotionArrival/PoseDelta telemetry mismatch.");
+                CoopPerfDiagnostics.Enabled = false;
+                CoopPerfDiagnostics.Reset();
+                return 92;
+            }
+            CoopPerfDiagnostics.Enabled = false;
+            CoopPerfDiagnostics.Reset();
+            Console.WriteLine("Real ControlData InvocationStub & MotionArrival/PoseDelta telemetry: OK");
+        }
+
         int pumpRc = RunPacketPumpBehavioralTests();
         if (pumpRc != 0) return pumpRc;
 

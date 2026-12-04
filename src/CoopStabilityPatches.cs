@@ -106,6 +106,7 @@ public static class CoopStabilityPatches
     private static bool _transferItemPatchInstalled;
     private static bool _cocUpdatePatchInstalled;
     private static bool _toolStopHandlingPatchInstalled;
+    private static bool _controlDataHookInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -238,6 +239,20 @@ public static class CoopStabilityPatches
     private static FieldInfo? _tthCurrentTileField;
     private static FieldInfo? _tthToolsField;
     private static FieldInfo? _tthDequipTaskField;
+
+    // Real ControlData hook (CharacterMovementControlComponent.ApplyControlData_InvocationStub)
+    private delegate void ApplyControlDataRunnerDelegate(IntPtr controlDataPtr, IntPtr lookOffsetPtr, IntPtr dirtyPtr);
+    private static ApplyControlDataRunnerDelegate? _applyControlDataRunner;
+
+    // Pairing burst signature tracker (bounded at 128 signatures)
+    private sealed class PairingSkipStat
+    {
+        public long Count;
+        public long FirstTickMs;
+        public long LastTickMs;
+    }
+    private static readonly Dictionary<string, PairingSkipStat> _pairingSkipStats = new();
+    private static readonly object _pairingSkipLock = new();
     // GameClientNetworkingComponent 30s-hello-timeout & disposal safety caches
     private static FieldInfo? _gcnCommsField;
     private static FieldInfo? _gcnServerField;
@@ -1973,6 +1988,44 @@ public static class CoopStabilityPatches
                     }
                 }
             }
+
+            // 18. CharacterMovementControlComponent.ApplyControlData_InvocationStub (real ControlData telemetry hook)
+            if (!_controlDataHookInstalled)
+            {
+                Type cmcType = typeof(Keen.Game2.Client.WorldObjects.Character.CharacterMovementControlComponent);
+                MethodInfo? applyMethod = cmcType.GetMethod("ApplyControlData", BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo? applyStub = cmcType.GetMethod("ApplyControlData_InvocationStub", BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo? applyStubRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourApplyControlDataInvocationStub), BindingFlags.NonPublic | BindingFlags.Static);
+                if (applyMethod != null && applyStub != null && applyStubRepl != null)
+                {
+                    Type writableLookOffsetType = applyMethod.GetParameters()[1].ParameterType;
+                    ConstructorInfo? writableCtor = writableLookOffsetType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                        .FirstOrDefault(c => c.GetParameters().Length == 2);
+                    if (writableCtor != null)
+                    {
+                        var dmCd = new DynamicMethod(
+                            "SE2Coop_ApplyControlDataRunner",
+                            typeof(void),
+                            new[] { typeof(IntPtr), typeof(IntPtr), typeof(IntPtr) },
+                            cmcType.Module,
+                            skipVisibility: true);
+                        ILGenerator ilCd = dmCd.GetILGenerator();
+                        ilCd.Emit(OpCodes.Ldarg_0);
+                        ilCd.Emit(OpCodes.Ldarg_1);
+                        ilCd.Emit(OpCodes.Ldarg_2);
+                        ilCd.Emit(OpCodes.Newobj, writableCtor);
+                        ilCd.Emit(OpCodes.Call, applyMethod);
+                        ilCd.Emit(OpCodes.Ret);
+                        _applyControlDataRunner = (ApplyControlDataRunnerDelegate)dmCd.CreateDelegate(typeof(ApplyControlDataRunnerDelegate));
+
+                        if (CoopDetour.PatchMethod(applyStub, applyStubRepl, "CharacterMovementControlComponent.ApplyControlData_InvocationStub", _log))
+                        {
+                            RuntimePatchesApplied++;
+                            _controlDataHookInstalled = true;
+                        }
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2195,6 +2248,35 @@ public static class CoopStabilityPatches
     private static async System.Threading.Tasks.Task AwaitVrageTaskAsync(Keen.VRage.Library.Threading.Task task)
     {
         await task;
+    }
+
+    private static unsafe void DetourApplyControlDataInvocationStub(byte** dataPointers, int loops, Scene scene, object jobContext)
+    {
+        if (dataPointers == null || loops <= 0 || _applyControlDataRunner == null)
+            return;
+
+        int* strides = (int*)dataPointers[-1];
+        bool diagEnabled = CoopPerfDiagnostics.Enabled;
+        long nowTicks = diagEnabled ? Stopwatch.GetTimestamp() : 0;
+
+        while (true)
+        {
+            if (diagEnabled)
+            {
+                var cd = (Keen.Game2.Simulation.WorldObjects.Movement.ControlData*)dataPointers[1];
+                bool isNeutral = cd->Movement == Vector3.Zero && cd->Rotation == Vector3.Zero;
+                CoopPerfDiagnostics.RecordControlState(isNeutral, nowTicks);
+            }
+
+            _applyControlDataRunner((IntPtr)dataPointers[1], (IntPtr)dataPointers[2], (IntPtr)dataPointers[3]);
+            if (--loops == 0)
+                break;
+
+            *dataPointers += *strides;
+            dataPointers[1] += strides[1];
+            dataPointers[2] += strides[2];
+            dataPointers[3]++;
+        }
     }
 
     private static void DetourWindTurbineUpdateState(object selfObj)
@@ -4875,27 +4957,103 @@ public static class CoopStabilityPatches
                 }
                 catch (SerializationException ex) when (IsNoMatchingLocalPairing(ex))
                 {
-                    if (_config.SuppressPairingLogSpam)
-                    {
-                        long total = Interlocked.Increment(ref _suppressedPairingErrorsCount);
-                        MaybeLogRateLimited(ref _lastPairingSummaryTicks,
-                            $"[NetPerf] Suppressed {total} out-of-order network pairing skip(s) (prevents client micro-lags).");
-                    }
-                    else
-                    {
-                        Log.Default.Warning($"Transport unit failed network pairing, skipping: {ex}");
-                    }
+                    RecordPairingSkip(chunkName, ex);
                 }
             }
         }
 
         int processed = chunks.Count;
+        bool trackMotion = CoopPerfDiagnostics.Enabled;
         for (int i = 0; i < processed; i++)
         {
-            _oopDispatchChunkAction(transport, chunks[i]);
+            object chunk = chunks[i];
+            if (trackMotion && chunk.GetType().Name == "SampledDataBatch")
+            {
+                bool hasBefore = TryReadLocalCharacterTransform(transport, out Keen.VRage.Core.WorldTransform beforeWt);
+                _oopDispatchChunkAction(transport, chunk);
+                double dist = -1.0;
+                double angleDeg = -1.0;
+                if (hasBefore && TryReadLocalCharacterTransform(transport, out Keen.VRage.Core.WorldTransform afterWt))
+                {
+                    dist = Vector3D.Distance(beforeWt.Position, afterWt.Position);
+                    float dot = Math.Clamp(Math.Abs(Quaternion.Dot(beforeWt.Orientation, afterWt.Orientation)), -1f, 1f);
+                    angleDeg = 2.0 * Math.Acos(dot) * (180.0 / Math.PI);
+                }
+                CoopPerfDiagnostics.RecordMotionArrivalAndPoseDelta(dist, angleDeg, Stopwatch.GetTimestamp());
+            }
+            else
+            {
+                _oopDispatchChunkAction(transport, chunk);
+            }
         }
         chunks.Clear();
         return processed;
+    }
+
+    private static bool TryReadLocalCharacterTransform(object transport, out Keen.VRage.Core.WorldTransform wt)
+    {
+        wt = default;
+        try
+        {
+            object? sessComp = _oopSessionCompProp?.GetValue(transport) ?? _oopSessionCompField?.GetValue(transport);
+            if (sessComp is SessionComponent comp && comp.Entity != null)
+            {
+                ClientPlayersSessionComponent? players = comp.Entity.GetSession<ClientPlayersSessionComponent>();
+                Entity? localChar = players?.LocalPlayerController?.GetTopControllable<CharacterControllableComponent>()?.Entity;
+                if (localChar != null)
+                {
+                    wt = localChar.Data.GetWorldTransform();
+                    return true;
+                }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private static void RecordPairingSkip(string chunkName, SerializationException ex)
+    {
+        if (!_config.SuppressPairingLogSpam)
+        {
+            Log.Default.Warning($"Transport unit failed network pairing, skipping: {ex}");
+            return;
+        }
+
+        string innerMsg = ex.InnerException?.Message ?? ex.Message;
+        int colonIdx = innerMsg.IndexOf(':');
+        string sig = colonIdx > 0 ? innerMsg.Substring(0, colonIdx) : innerMsg;
+        if (sig.Length > 64) sig = sig.Substring(0, 64);
+
+        long nowMs = Environment.TickCount64;
+        long sigCount;
+        long firstMs;
+        lock (_pairingSkipLock)
+        {
+            if (!_pairingSkipStats.TryGetValue(sig, out PairingSkipStat? stat))
+            {
+                if (_pairingSkipStats.Count >= 128) _pairingSkipStats.Clear();
+                stat = new PairingSkipStat { FirstTickMs = nowMs, LastTickMs = nowMs, Count = 1 };
+                _pairingSkipStats[sig] = stat;
+            }
+            else
+            {
+                stat.Count++;
+                stat.LastTickMs = nowMs;
+            }
+            sigCount = stat.Count;
+            firstMs = stat.FirstTickMs;
+        }
+
+        long total = Interlocked.Increment(ref _suppressedPairingErrorsCount);
+        if (sigCount == 1)
+        {
+            _log($"[NetPerf] First pairing skip chunk={chunkName} sig={sig}: {innerMsg}");
+        }
+        else
+        {
+            MaybeLogRateLimited(ref _lastPairingSummaryTicks,
+                $"[NetPerf] Pairing skip summary: sig={sig} count={sigCount} total={total} windowMs={nowMs - firstMs}.");
+        }
     }
 
     private static bool IsNoMatchingLocalPairing(Exception ex)
