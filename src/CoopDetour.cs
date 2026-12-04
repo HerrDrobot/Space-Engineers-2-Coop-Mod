@@ -335,10 +335,6 @@ internal static class CoopDetour
                 if (dst == IntPtr.Zero)
                     continue;
 
-                // If the patched native body is still intact, Tier1 promotion did not swap it out.
-                if (entry.BodyAddr != IntPtr.Zero && IsAbsoluteJumpTo(entry.BodyAddr, dst))
-                    continue;
-
                 IntPtr fp = entry.Target.MethodHandle.GetFunctionPointer();
                 if (fp == IntPtr.Zero)
                     continue;
@@ -354,6 +350,13 @@ internal static class CoopDetour
                 if (!IsAddressPatched(resolved))
                 {
                     WriteAbsoluteJump(resolved, dst);
+                    lock (PatchLock)
+                    {
+                        if (i < RegisteredPatches.Count && RegisteredPatches[i].Label == entry.Label)
+                        {
+                            RegisteredPatches[i] = (entry.Target, entry.Replacement, entry.Label, entry.IsGenericCanon, resolved);
+                        }
+                    }
                     RecordStatus(entry.Label, CoopPatchStatus.Applied, $"tier1-repatched code=0x{resolved.ToInt64():X} -> 0x{dst.ToInt64():X}", resolved, entry.IsGenericCanon);
                     repatched++;
                     log($"[DETOUR-TIER1-REPATCH] {entry.Label}: newBody=0x{resolved.ToInt64():X} -> 0x{dst.ToInt64():X}");

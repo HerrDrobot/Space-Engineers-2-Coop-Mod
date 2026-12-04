@@ -107,6 +107,7 @@ public static class CoopStabilityPatches
     private static bool _cocUpdatePatchInstalled;
     private static bool _toolStopHandlingPatchInstalled;
     private static bool _controlDataHookInstalled;
+    private static bool _controlPanelSortGridsPatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -243,6 +244,12 @@ public static class CoopStabilityPatches
     // Real ControlData hook (CharacterMovementControlComponent.ApplyControlData_InvocationStub)
     private delegate void ApplyControlDataRunnerDelegate(IntPtr controlDataPtr, IntPtr lookOffsetPtr, IntPtr dirtyPtr);
     private static ApplyControlDataRunnerDelegate? _applyControlDataRunner;
+
+    // ControlPanelTreeViewModel.SortGrids bounds-guard & CrashShield (prevents AvaloniaList<T>.Move ArgumentOutOfRangeException)
+    private static FieldInfo? _cpTreeGridsField;
+    private static PropertyInfo? _cpGridEntityIdProp;
+    private static PropertyInfo? _cpGridDisplayNameProp;
+    private static MethodInfo? _cpGridsMoveMethod;
 
     // Pairing burst signature tracker (bounded at 128 signatures)
     private sealed class PairingSkipStat
@@ -2026,6 +2033,38 @@ public static class CoopStabilityPatches
                     }
                 }
             }
+
+            // 19. ControlPanelTreeViewModel.SortGrids(EntityId) bounds-guard & CrashShield
+            // Prevents AvaloniaList<T>.Move ArgumentOutOfRangeException when a grid is removed/replicated concurrently in Co-op.
+            if (!_controlPanelSortGridsPatchInstalled && _config.EnableCrashShield)
+            {
+                Type cpTreeType = typeof(Keen.Game2.Client.UI.TerminalScreen.ControlPanel.ControlPanelTreeViewModel);
+                MethodInfo? sortGridsMethod = cpTreeType.GetMethod(
+                    "SortGrids",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    null,
+                    new[] { typeof(Keen.VRage.Multiplayer.SecureIds.EntityId) },
+                    null);
+                MethodInfo? sortGridsRepl = typeof(CoopStabilityPatches).GetMethod(
+                    nameof(DetourControlPanelSortGrids),
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                if (sortGridsMethod != null && sortGridsRepl != null)
+                {
+                    _cpTreeGridsField = cpTreeType.GetField("_grids", BindingFlags.NonPublic | BindingFlags.Instance);
+                    Type? gridVmType = _cpTreeGridsField?.FieldType.IsGenericType == true
+                        ? _cpTreeGridsField.FieldType.GetGenericArguments()[0]
+                        : null;
+                    _cpGridEntityIdProp = gridVmType?.GetProperty("EntityId", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _cpGridDisplayNameProp = gridVmType?.GetProperty("DisplayName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _cpGridsMoveMethod = _cpTreeGridsField?.FieldType.GetMethod("Move", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(int) }, null);
+
+                    if (CoopDetour.PatchMethod(sortGridsMethod, sortGridsRepl, "ControlPanelTreeViewModel.SortGrids", _log))
+                    {
+                        RuntimePatchesApplied++;
+                        _controlPanelSortGridsPatchInstalled = true;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2038,6 +2077,98 @@ public static class CoopStabilityPatches
     // Instance-ABI bridge: TerminalInventoryInteraction.TransferItemAsync returns a 16-byte struct Task<...>,
     // so on Windows x64 ABI `this` is in RCX and the hidden return buffer is in RDX.
     // A static detour would swap RCX/RDX and cause an immediate native AccessViolationException.
+    private static void DetourControlPanelSortGrids(object self, Keen.VRage.Multiplayer.SecureIds.EntityId mainEntity)
+    {
+        try
+        {
+            if (self == null || _cpTreeGridsField?.GetValue(self) is not IList grids)
+                return;
+
+            int count = grids.Count;
+            if (count <= 1)
+                return;
+
+            int startIdx = 0;
+            if (_cpGridEntityIdProp != null)
+            {
+                int mainIdx = -1;
+                for (int i = 0; i < count; i++)
+                {
+                    object? item = grids[i];
+                    if (item == null)
+                        continue;
+                    try
+                    {
+                        if (_cpGridEntityIdProp.GetValue(item) is Keen.VRage.Multiplayer.SecureIds.EntityId eid && eid.Equals(mainEntity))
+                        {
+                            mainIdx = i;
+                            break;
+                        }
+                    }
+                    catch
+                    {
+                        // Disposed/uninitialized ControlPanelGridViewModel with null Model
+                    }
+                }
+
+                if (mainIdx > 0 && mainIdx < count)
+                {
+                    SafeMoveListItem(grids, mainIdx, 0);
+                    startIdx = 1;
+                }
+                else if (mainIdx == 0)
+                {
+                    startIdx = 1;
+                }
+            }
+
+            if (_cpGridDisplayNameProp != null && count - startIdx > 1)
+            {
+                // Selection sort with bounded Move() preserves AvaloniaList change notifications without OOB risk.
+                for (int targetIdx = startIdx; targetIdx < count - 1; targetIdx++)
+                {
+                    int bestIdx = targetIdx;
+                    string bestName = _cpGridDisplayNameProp.GetValue(grids[targetIdx]) as string ?? string.Empty;
+                    for (int scanIdx = targetIdx + 1; scanIdx < count; scanIdx++)
+                    {
+                        string scanName = _cpGridDisplayNameProp.GetValue(grids[scanIdx]) as string ?? string.Empty;
+                        if (StringComparer.OrdinalIgnoreCase.Compare(scanName, bestName) < 0)
+                        {
+                            bestIdx = scanIdx;
+                            bestName = scanName;
+                        }
+                    }
+                    if (bestIdx != targetIdx)
+                    {
+                        SafeMoveListItem(grids, bestIdx, targetIdx);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("ControlPanelTreeViewModel.SortGrids", ex);
+        }
+    }
+
+    private static void SafeMoveListItem(IList list, int oldIndex, int newIndex)
+    {
+        int count = list.Count;
+        if (oldIndex < 0 || oldIndex >= count || newIndex < 0 || newIndex >= count || oldIndex == newIndex)
+            return;
+
+        if (_cpGridsMoveMethod != null)
+        {
+            _cpGridsMoveMethod.Invoke(list, new object[] { oldIndex, newIndex });
+            return;
+        }
+
+        object? item = list[oldIndex];
+        list.RemoveAt(oldIndex);
+        if (newIndex > list.Count)
+            newIndex = list.Count;
+        list.Insert(newIndex, item);
+    }
     private sealed class TransferItemDetourTarget
     {
         [MethodImpl(MethodImplOptions.NoInlining)]

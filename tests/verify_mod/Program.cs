@@ -310,6 +310,41 @@ static class Program
         int extraRc = RunExtendedAuditTests(gameDir, mp, voxels, logs);
         if (extraRc != 0) return extraRc;
 
+        // Test ControlPanelTreeViewModel.SortGrids bounds guard when mainEntity is missing from _grids
+        {
+            var cpTreeType = typeof(Keen.Game2.Client.UI.TerminalScreen.ControlPanel.ControlPanelTreeViewModel);
+            var cpVm = RuntimeHelpers.GetUninitializedObject(cpTreeType);
+            var gridsField = cpTreeType.GetField("_grids", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var gridsList = Activator.CreateInstance(gridsField.FieldType)!;
+            var gridVmType = gridsField.FieldType.GetGenericArguments()[0];
+            var g1 = RuntimeHelpers.GetUninitializedObject(gridVmType);
+            var g2 = RuntimeHelpers.GetUninitializedObject(gridVmType);
+            var nameField = gridVmType.GetField("_displayName", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            nameField.SetValue(g1, "Zulu Grid");
+            nameField.SetValue(g2, "Alpha Grid");
+            var addMethod = gridsField.FieldType.GetMethod("Add", new[] { gridVmType })!;
+            addMethod.Invoke(gridsList, new[] { g1 });
+            addMethod.Invoke(gridsList, new[] { g2 });
+            gridsField.SetValue(cpVm, gridsList);
+
+            var sortMethod = cpTreeType.GetMethod("SortGrids", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+            sortMethod.Invoke(cpVm, new object[] { default(Keen.VRage.Multiplayer.SecureIds.EntityId) });
+
+            var countProp = gridsField.FieldType.GetProperty("Count")!;
+            if ((int)countProp.GetValue(gridsList)! != 2)
+                return 21;
+            var itemProp = gridsField.FieldType.GetProperty("Item")!;
+            var firstName = nameField.GetValue(itemProp.GetValue(gridsList, new object[] { 0 })!) as string;
+            if (firstName != "Alpha Grid")
+                return 22;
+            Console.WriteLine("ControlPanelTreeViewModel.SortGrids bounds guard: OK");
+        }
+
+        // Verify CoopDetour.ReapplyIfTierPromoted runs cleanly
+        if (CoopDetour.ReapplyIfTierPromoted(logs.Add) < 0)
+            return 23;
+        Console.WriteLine("CoopDetour.ReapplyIfTierPromoted check: OK");
+
         Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
         return 0;
     }

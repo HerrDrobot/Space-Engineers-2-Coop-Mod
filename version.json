@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.8",
-    "tag":  "v2.3.8",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.8.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.8/SE2-Coop4P-Freunde-v2.3.8.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.8",
-    "zipSha256":  "03B0A3A82BEF7730B02571B74912A3B9160E73DB7D4B7F2D9C680842D31BCEE4",
-    "dllSha256":  "E80C0681C8C34D8E7E2CB3499A4C3CBEE48F350B842248CE358FB2D571163445",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.8 (Fix SectorId field binding, pairing burst log throttling, real ControlData/SampledDataBatch diagnostics)",
-    "publishedAt":  "2026-12-04T22:30:45Z"
+    "version":  "2.3.9",
+    "tag":  "v2.3.9",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.9.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.9/SE2-Coop4P-Freunde-v2.3.9.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.9",
+    "zipSha256":  "09CAD8DCEAEE4085E012625599342545B6185B34076AA7F447407B199F7DDC7E",
+    "dllSha256":  "A1C1A2509658AAB1B9D82DBF9DF6C1949FB771AA49D1BBC895D77453735707EA",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.9 (Fix Tier-1 JIT detour repatching for OOP DispatchDataToRemote crash, add ControlPanelTreeViewModel.SortGrids CrashShield)",
+    "publishedAt":  "2026-12-04T22:37:55Z"
 }
