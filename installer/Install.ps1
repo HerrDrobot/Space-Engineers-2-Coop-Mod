@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Space Engineers 2 - 4-Spieler Co-op Mod Installer (v2.3.15)" -ForegroundColor Cyan
+Write-Host "  Space Engineers 2 - 4-Spieler Co-op Mod Installer (v2.3.16)" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 

@@ -4546,6 +4546,8 @@ public static class CoopStabilityPatches
     }
 
     private static FieldInfo? _uiToolbarVmField;
+    private static FieldInfo? _uiToolbarHostField;
+    private static FieldInfo? _thToolbarField;
     private static FieldInfo? _tbVmStateHandlerField;
     private static FieldInfo? _tbVmHandlerField;
     private static FieldInfo? _tbIhIsActiveField;
@@ -4557,7 +4559,6 @@ public static class CoopStabilityPatches
     private static FieldInfo? _btcIndexField;
     private static MethodInfo? _btrTryGetToolbarMethod;
     private static int _cockpitToolbarRetryInFlight;
-    private static bool _sawPlayerToolbarOnce;
 
     public static void EnsureClientToolbarSynced(Session clientSession, Action<string> log)
     {
@@ -4629,6 +4630,10 @@ public static class CoopStabilityPatches
         {
             _uiToolbarVmField ??= typeof(Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent)
                 .GetField("_toolbarVm", BindingFlags.NonPublic | BindingFlags.Instance);
+            _uiToolbarHostField ??= typeof(Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent)
+                .GetField("_toolbarHost", BindingFlags.NonPublic | BindingFlags.Instance);
+            _thToolbarField ??= typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarHostScreenViewModel)
+                .GetField("_toolbar", BindingFlags.NonPublic | BindingFlags.Instance);
             _tbVmStateHandlerField ??= typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
                 .GetField("_toolbarStateHandler", BindingFlags.NonPublic | BindingFlags.Instance);
             _tbVmHandlerField ??= typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
@@ -4652,11 +4657,13 @@ public static class CoopStabilityPatches
 
             var inGameUi = clientSession.TryGet<Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent>();
             var tbVm = inGameUi != null ? _uiToolbarVmField?.GetValue(inGameUi) as Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel : null;
+            if (tbVm == null && inGameUi != null && _uiToolbarHostField?.GetValue(inGameUi) is object tbHost)
+            {
+                tbVm = _thToolbarField?.GetValue(tbHost) as Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel;
+            }
             object? stateHandler = tbVm != null ? _tbVmStateHandlerField?.GetValue(tbVm) : null;
             object? tbHandler = tbVm != null ? _tbVmHandlerField?.GetValue(tbVm) : null;
             bool isPlayerTb = stateHandler is PlayerToolbarStateSessionComponent;
-            if (isPlayerTb && tbVm != null && tbVm.Visible)
-                _sawPlayerToolbarOnce = true;
 
             var blockTbCtrl = stateHandler as Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent;
             Entity? controlled = null;
@@ -4673,13 +4680,12 @@ public static class CoopStabilityPatches
                     blockTbCtrl = controlled.TryGet<Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent>();
             }
 
-            if (_sawPlayerToolbarOnce && (tbVm == null || !tbVm.Visible || !isPlayerTb))
             {
                 object? obsCtrl = tbHandler != null ? _tbIhObserverField?.GetValue(tbHandler) : null;
                 bool? ihActive = tbHandler != null && _tbIhIsActiveField?.GetValue(tbHandler) is bool b ? b : null;
-                string stateKey = $"{tbVm == null}_{tbVm?.Visible}_{stateHandler?.GetType().Name ?? "null"}_{obsCtrl?.GetType().Name ?? "null"}";
+                string stateKey = $"{inGameUi == null}_{tbVm == null}_{tbVm?.Visible}_{stateHandler?.GetType().Name ?? "null"}_{obsCtrl?.GetType().Name ?? "null"}_{blockTbCtrl != null}";
                 LogOnce("cockpit_tb_diag_" + stateKey,
-                    $"[CockpitToolbarDiag] tbVmNull={tbVm == null}, visible={tbVm?.Visible}, vmTiles={tbVm?.ToolbarTileViewModels?.Count ?? -1}, stateHandler={stateHandler?.GetType().Name ?? "null"}, ihActive={ihActive}, obs={obsCtrl?.GetType().Name ?? "null"}, ctrlEntity={controlled?.ToString() ?? "null"}");
+                    $"[CockpitToolbarDiag] uiNull={inGameUi == null}, tbVmNull={tbVm == null}, visible={tbVm?.Visible}, vmTiles={tbVm?.ToolbarTileViewModels?.Count ?? -1}, stateHandler={stateHandler?.GetType().Name ?? "null"}, ihActive={ihActive}, obs={obsCtrl?.GetType().Name ?? "null"}, blockTbCtrl={blockTbCtrl != null}, ctrlEntity={controlled?.ToString() ?? "null"}");
             }
 
             if (blockTbCtrl == null || controlled == null)
