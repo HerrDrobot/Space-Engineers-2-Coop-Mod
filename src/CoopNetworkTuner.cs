@@ -87,8 +87,12 @@ internal sealed class CoopNetworkTuner
 	public string ExportDiagnosticReport(LobbySnapshot? snapshot, IReadOnlyList<string> recentEvents)
 	{
 		string text = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
-		string folderPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-		string text2 = Path.Combine(Directory.Exists(folderPath) ? folderPath : (Path.GetDirectoryName(_logFilePath) ?? AppContext.BaseDirectory), "SE2Coop_Report_" + text + ".txt");
+		string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+		string reportSubDir = Path.Combine(desktopDir, "SE2Coop_Report");
+		string targetDir = Directory.Exists(reportSubDir)
+			? reportSubDir
+			: (Directory.Exists(desktopDir) ? desktopDir : (Path.GetDirectoryName(_logFilePath) ?? AppContext.BaseDirectory));
+		string text2 = Path.Combine(targetDir, "SE2Coop_Report_" + text + ".txt");
 		StringBuilder stringBuilder = new StringBuilder(16384);
 		stringBuilder.AppendLine("============================================================");
 		stringBuilder.AppendLine($"  SPACE ENGINEERS 2 CO-OP DIAGNOSTIC REPORT (Mod v{ModInfo.Version})");
