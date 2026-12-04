@@ -109,6 +109,7 @@ public static class CoopStabilityPatches
     private static bool _controlDataHookInstalled;
     private static bool _controlPanelSortGridsPatchInstalled;
     private static bool _attachControlPanelPatchInstalled;
+    private static bool _planetDiscoverableRawMaterialsPatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -257,6 +258,12 @@ public static class CoopStabilityPatches
         object self,
         Keen.VRage.DCS.Components.Entity entity);
     private static AttachControlPanelOrigDelegate? _origAttachControlPanelModel;
+
+    // PlanetDiscoverable.get_RawMaterials null-biome CrashShield (prevents MapScreen NullReferenceException on joined clients)
+    private static FieldInfo? _pdRawMaterialsField;
+    private static FieldInfo? _pdBiomeDefinitionField;
+    private static PropertyInfo? _biomeMaterialMapProp;
+    private static PropertyInfo? _matMapMappingsProp;
 
     // Pairing burst signature tracker (bounded at 128 signatures)
     private sealed class PairingSkipStat
@@ -2139,6 +2146,30 @@ public static class CoopStabilityPatches
                     }
                 }
             }
+
+            // 21. PlanetDiscoverable.get_RawMaterials null-biome CrashShield
+            // Prevents NullReferenceException when opening MapScreen on a joined client before PlanetDiscoverable._biomeDefinition is populated.
+            if (!_planetDiscoverableRawMaterialsPatchInstalled && _config.EnableCrashShield)
+            {
+                Type pdType = typeof(Keen.Game2.Simulation.GameSystems.Discoveries.Discoverables.PlanetDiscoverable);
+                MethodInfo? getRawMatMethod = pdType.GetProperty("RawMaterials", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetGetMethod(true);
+                MethodInfo? getRawMatRepl = typeof(CoopStabilityPatches).GetMethod(
+                    nameof(DetourPlanetDiscoverableGetRawMaterials),
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                if (getRawMatMethod != null && getRawMatRepl != null)
+                {
+                    _pdRawMaterialsField = pdType.GetField("_rawMaterials", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _pdBiomeDefinitionField = pdType.GetField("_biomeDefinition", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _biomeMaterialMapProp = _pdBiomeDefinitionField?.FieldType.GetProperty("MaterialMap", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _matMapMappingsProp = _biomeMaterialMapProp?.PropertyType.GetProperty("MaterialMappings", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+                    if (CoopDetour.PatchMethod(getRawMatMethod, getRawMatRepl, "PlanetDiscoverable.get_RawMaterials", _log))
+                    {
+                        RuntimePatchesApplied++;
+                        _planetDiscoverableRawMaterialsPatchInstalled = true;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2243,6 +2274,61 @@ public static class CoopStabilityPatches
             newIndex = list.Count;
         list.Insert(newIndex, item);
     }
+    private static HashSet<Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition> DetourPlanetDiscoverableGetRawMaterials(object self)
+    {
+        try
+        {
+            if (self == null)
+                return new HashSet<Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition>();
+
+            if (_pdRawMaterialsField?.GetValue(self) is HashSet<Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition> existing)
+                return existing;
+
+            object? biome = _pdBiomeDefinitionField?.GetValue(self);
+            if (biome == null)
+            {
+                RecordShieldCatch("PlanetDiscoverable.get_RawMaterials (null _biomeDefinition)", null);
+                return new HashSet<Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition>();
+            }
+
+            var result = new HashSet<Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition>();
+            object? matMap = _biomeMaterialMapProp?.GetValue(biome);
+            object? mappingsObj = matMap != null ? _matMapMappingsProp?.GetValue(matMap) : null;
+            if (mappingsObj is IEnumerable mappings)
+            {
+                foreach (object? entry in mappings)
+                {
+                    if (entry == null)
+                        continue;
+                    Type entryType = entry.GetType();
+                    foreach (PropertyInfo prop in entryType.GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                    {
+                        if (typeof(Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition).IsAssignableFrom(prop.PropertyType) &&
+                            prop.GetValue(entry) is Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition mat)
+                        {
+                            result.Add(mat);
+                        }
+                    }
+                    foreach (FieldInfo fld in entryType.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                    {
+                        if (typeof(Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition).IsAssignableFrom(fld.FieldType) &&
+                            fld.GetValue(entry) is Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition mat)
+                        {
+                            result.Add(mat);
+                        }
+                    }
+                }
+            }
+            _pdRawMaterialsField?.SetValue(self, result);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("PlanetDiscoverable.get_RawMaterials", ex);
+            return new HashSet<Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition>();
+        }
+    }
+
     private sealed class AttachControlPanelModelDetourTarget
     {
         [MethodImpl(MethodImplOptions.NoInlining)]

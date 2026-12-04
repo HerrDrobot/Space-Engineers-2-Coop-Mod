@@ -360,6 +360,19 @@ static class Program
             Console.WriteLine("ControlPanelViewModel.AttachControlPanelModel x64 ABI & CrashShield: OK");
         }
 
+        // Test PlanetDiscoverable.get_RawMaterials null-biome CrashShield
+        {
+            var pdType = typeof(Keen.Game2.Simulation.GameSystems.Discoveries.Discoverables.PlanetDiscoverable);
+            var pd = (Keen.Game2.Simulation.GameSystems.Discoveries.Discoverables.PlanetDiscoverable)RuntimeHelpers.GetUninitializedObject(pdType);
+            long beforeCatches = CoopStabilityPatches.CrashShieldCaughtCount;
+            var mats = pd.RawMaterials;
+            if (mats == null || mats.Count != 0)
+                return 26;
+            if (CoopStabilityPatches.CrashShieldCaughtCount <= beforeCatches)
+                return 27;
+            Console.WriteLine("PlanetDiscoverable.get_RawMaterials null-biome CrashShield: OK");
+        }
+
         Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
         return 0;
     }
