@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.13",
-    "tag":  "v2.3.13",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.13.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.13/SE2-Coop4P-Freunde-v2.3.13.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.13",
-    "zipSha256":  "41FD1AE6D3D65280277F5AF6242EF5C2EDD0671CBF5E373C8E9F096746087845",
-    "dllSha256":  "BDDCB8EACE203760FE5406843CCDAB44BEAE7289494A7E847165CCFED9DF5642",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.13 (Add Cockpit BlockToolbarControllerComponent reconciler + ToolsRenderAdapterComponent.OnToolCreated shadow-caster CrashShield)",
-    "publishedAt":  "2026-12-04T23:25:12Z"
+    "version":  "2.3.14",
+    "tag":  "v2.3.14",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.14.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.14/SE2-Coop4P-Freunde-v2.3.14.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.14",
+    "zipSha256":  "5A2B024913C300EE4E0ED3CBC1B3BF5ACA998559A867DC97B919DE453468D118",
+    "dllSha256":  "5354014A57C2C2821BD943A0678A735C6FEAD837209A669FAE9C085D9AE6DABC",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.14 (Auto-exit without confirmation dialog on 1-click Main Menu update)",
+    "publishedAt":  "2026-12-04T23:38:46Z"
 }

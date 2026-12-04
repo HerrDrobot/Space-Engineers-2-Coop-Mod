@@ -233,21 +233,7 @@ internal sealed class CoopUiOverlay
 				exitTimer.Tick += delegate
 				{
 					exitTimer.Stop();
-					try
-					{
-						if (((StyledElement)(object)screen).DataContext is MainMenuScreenViewModel vm)
-						{
-							vm.Exit();
-						}
-						else
-						{
-							Environment.Exit(0);
-						}
-					}
-					catch
-					{
-						Environment.Exit(0);
-					}
+					Environment.Exit(0);
 				};
 				exitTimer.Start();
 			}
