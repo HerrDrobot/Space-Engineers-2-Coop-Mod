@@ -278,6 +278,8 @@ public static class CoopStabilityPatches
     private static Func<object, IPeerToPeerSession?>? _oopCompGetCommFunc;
     private static Action<object>? _oopCompOverrideReplayAction;
     private static Func<object, GameServiceUser, object?>? _oopCompTryGetTransportFunc;
+    private static FieldInfo? _oopCompTransportsField;
+    private static MethodInfo? _oopCompAfterDispatchMethod;
     private static Func<object, Stream, SerializationContext>? _oopCreateDeserializeCtxFunc;
     private static Action<object, object>? _oopDispatchChunkAction;
     private static long _suppressedPairingErrorsCount;
@@ -2008,6 +2010,7 @@ public static class CoopStabilityPatches
 
         try
         {
+            await Keen.VRage.Library.Threading.Task.SetLifetime(new object());
             return await _origTransferItemAsync(self, targetInventory, movedItem, amount, targetSlot);
         }
         catch (Exception ex)
@@ -2123,6 +2126,7 @@ public static class CoopStabilityPatches
 
         try
         {
+            await Keen.VRage.Library.Threading.Task.SetLifetime(new object());
             if (_tthCurrentTileField?.GetValue(self) == null)
                 return;
 
@@ -3958,6 +3962,27 @@ public static class CoopStabilityPatches
                         {
                             RuntimePatchesApplied++;
                         }
+
+                        // Also patch DispatchDataToRemote + its ReadyToRun InvocationStub so inlined DispatchMessages() cannot bypass our outbound CrashShield!
+                        _oopCompTransportsField = oopCompType.GetField("_transports", anyInst);
+                        _oopCompAfterDispatchMethod = oopCompType.GetMethod("AfterDispatchDataToRemote", anyInst);
+                        MethodInfo? dispDataMethod = oopCompType.GetMethod("DispatchDataToRemote", anyInst);
+                        MethodInfo? dispDataRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourOopDispatchDataToRemote), anyStatic);
+                        MethodInfo? dispDataStub = oopCompType.GetMethod("DispatchDataToRemote_InvocationStub", anyStatic);
+                        MethodInfo? dispDataStubRepl = typeof(CoopStabilityPatches).GetMethod(nameof(DetourOopDispatchDataToRemoteInvocationStub), anyStatic);
+                        if (_oopCompTransportsField != null && _oopDispatchBatchAction != null)
+                        {
+                            if (dispDataMethod != null && dispDataRepl != null &&
+                                CoopDetour.PatchMethod(dispDataMethod, dispDataRepl, "OutOfProcessPeerTransportSessionComponent.DispatchDataToRemote", _log))
+                            {
+                                RuntimePatchesApplied++;
+                            }
+                            if (dispDataStub != null && dispDataStubRepl != null &&
+                                CoopDetour.PatchMethod(dispDataStub, dispDataStubRepl, "OutOfProcessPeerTransportSessionComponent.DispatchDataToRemote_InvocationStub", _log))
+                            {
+                                RuntimePatchesApplied++;
+                            }
+                        }
                     }
                 }
             }
@@ -4590,6 +4615,52 @@ public static class CoopStabilityPatches
             catch
             {
             }
+        }
+    }
+
+    private static unsafe void DetourOopDispatchDataToRemoteInvocationStub(byte** dataPointers, int loops, Scene scene, object jobContext)
+    {
+        if (dataPointers == null || loops <= 0 || _getOopCompBindInstance == null)
+            return;
+
+        int* strides = (int*)dataPointers[-1];
+        while (true)
+        {
+            object? comp = _getOopCompBindInstance((IntPtr)dataPointers[1]);
+            if (comp != null)
+            {
+                DetourOopDispatchDataToRemote(comp);
+            }
+            if (--loops == 0)
+                break;
+
+            *dataPointers += *strides;
+            dataPointers[1] += strides[1];
+        }
+    }
+
+    internal static void DetourOopDispatchDataToRemote(object self)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            if (_oopCompTransportsField?.GetValue(self) is IDictionary transports)
+            {
+                foreach (object? transport in transports.Values)
+                {
+                    if (transport != null)
+                    {
+                        DetourOopDispatchMessages(transport);
+                    }
+                }
+            }
+            _oopCompAfterDispatchMethod?.Invoke(self, null);
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("OutOfProcessPeerTransportSessionComponent.DispatchDataToRemote", ex);
         }
     }
 

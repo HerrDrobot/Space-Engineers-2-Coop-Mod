@@ -887,6 +887,9 @@ static class Program
         tthInst.StopHandling(true, false).GetAwaiter().GetResult();
         Console.WriteLine("ToolToolbarHandlerComponent.StopHandling ABI & deadlock guard: OK");
 
+        CoopStabilityPatches.DetourOopDispatchDataToRemote(uninitOopComp);
+        Console.WriteLine("OutOfProcessPeerTransportSessionComponent.DispatchDataToRemote guard: OK");
+
         int pumpRc = RunPacketPumpBehavioralTests();
         if (pumpRc != 0) return pumpRc;
 
