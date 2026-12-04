@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.14",
-    "tag":  "v2.3.14",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.14.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.14/SE2-Coop4P-Freunde-v2.3.14.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.14",
-    "zipSha256":  "5A2B024913C300EE4E0ED3CBC1B3BF5ACA998559A867DC97B919DE453468D118",
-    "dllSha256":  "5354014A57C2C2821BD943A0678A735C6FEAD837209A669FAE9C085D9AE6DABC",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.14 (Auto-exit without confirmation dialog on 1-click Main Menu update)",
-    "publishedAt":  "2026-12-04T23:38:46Z"
+    "version":  "2.3.15",
+    "tag":  "v2.3.15",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.15.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.15/SE2-Coop4P-Freunde-v2.3.15.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.15",
+    "zipSha256":  "340099C756CC340F05BF9982A2D9F5943357F1766ACC6D3C1B21BA1FC9D6AFB5",
+    "dllSha256":  "0E6D693CED2C034E846A59FF4FAE1DB65836F0080AB0154CB2BA817126A9AEFF",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.15 (Direct InGameUI cockpit toolbar diagnostics \u0026 reconciler)",
+    "publishedAt":  "2026-12-04T23:44:53Z"
 }
