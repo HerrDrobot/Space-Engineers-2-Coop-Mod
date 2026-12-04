@@ -7,6 +7,7 @@ namespace SE2CoopMod;
 
 internal enum PerfMetricKind
 {
+    /// <summary>Monotonic interval between ProcessFromRemote pump calls (not a standalone render/input latency metric).</summary>
     FrameGapMs = 0,
     MoveToDcsWaitMs = 1,
     MoveToDcsCallbackMs = 2,
@@ -18,7 +19,11 @@ internal enum PerfMetricKind
     NetPacketsPerTick = 8,
     NetBytesPerTick = 9,
     NetChunksPerTick = 10,
-    ControlStateAgeMs = 11
+    ControlStateAgeMs = 11,
+    PumpReadCopyMs = 12,
+    PumpProcessMs = 13,
+    PumpOldestAgeMs = 14,
+    PumpMaxSinglePacketMs = 15
 }
 
 internal readonly record struct PerfSummarySnapshot(
@@ -43,7 +48,7 @@ internal readonly record struct StallTraceEntry(
 /// </summary>
 internal static class CoopPerfDiagnostics
 {
-    private const int MetricCount = 12;
+    private const int MetricCount = 16;
     private const int RingCapacity = 256;
     private const int StallRingCapacity = 64;
     private const double DefaultStallThresholdMs = 50.0;
@@ -245,6 +250,30 @@ internal static class CoopPerfDiagnostics
         return new PerfSummarySnapshot(n, p50, p95, p99, max);
     }
 
+    public static void RecordPacketPumpRun(in PacketPumpRunReport report)
+    {
+        SetPendingNetworkPackets(report.QueuedPacketsRemaining);
+        if (!_enabled)
+            return;
+
+        RecordSample(PerfMetricKind.NetProcessFromRemoteMs, report.TotalMs);
+        RecordSample(PerfMetricKind.PumpReadCopyMs, report.ReadCopyMs);
+        RecordSample(PerfMetricKind.PumpProcessMs, report.ProcessMs);
+        RecordSample(PerfMetricKind.PumpOldestAgeMs, report.OldestQueuedAgeMs);
+        RecordSample(PerfMetricKind.PumpMaxSinglePacketMs, report.MaxSinglePacketMs);
+
+        if (report.PacketsProcessed > 0)
+        {
+            RecordSample(PerfMetricKind.NetPacketsPerTick, report.PacketsProcessed);
+            RecordSample(PerfMetricKind.NetBytesPerTick, report.BytesProcessed);
+            RecordSample(PerfMetricKind.NetChunksPerTick, report.ChunksProcessed);
+        }
+        if (report.TotalMs >= DefaultStallThresholdMs)
+        {
+            RecordStall("ProcessFromRemote", report.TotalMs);
+        }
+    }
+
     public static void MaybeLogSummaryThrottled(Action<string> log, int intervalSeconds = 15)
     {
         if (!_enabled)
@@ -264,16 +293,18 @@ internal static class CoopPerfDiagnostics
         PerfSummarySnapshot oreGen = GetSummary(PerfMetricKind.OreSyncBgGenMs);
         PerfSummarySnapshot oreCommit = GetSummary(PerfMetricKind.OreSyncCommitMs);
         PerfSummarySnapshot netProc = GetSummary(PerfMetricKind.NetProcessFromRemoteMs);
+        PerfSummarySnapshot netSingle = GetSummary(PerfMetricKind.PumpMaxSinglePacketMs);
+        PerfSummarySnapshot netAge = GetSummary(PerfMetricKind.PumpOldestAgeMs);
         PerfSummarySnapshot ctrlAge = GetSummary(PerfMetricKind.ControlStateAgeMs);
 
-        var sb = new StringBuilder(320);
+        var sb = new StringBuilder(384);
         sb.Append($"[PerfDiag] Stalls={Interlocked.Read(ref _stallCountTotal)} NetPending={PendingNetworkPackets} ");
-        sb.Append($"TickGap(p95={gap.P95:F1}/max={gap.Max:F1}ms) ");
+        sb.Append($"PumpGap(p95={gap.P95:F1}/max={gap.Max:F1}ms) ");
         sb.Append($"DCSWait(p95={dcsWait.P95:F1}/max={dcsWait.Max:F1}ms) ");
         sb.Append($"DCSCb(p95={dcsCb.P95:F1}/max={dcsCb.Max:F1}ms) ");
         sb.Append($"OreBg(p95={oreGen.P95:F1}/max={oreGen.Max:F1}ms) ");
         sb.Append($"OreCommit(p95={oreCommit.P95:F1}/max={oreCommit.Max:F1}ms) ");
-        sb.Append($"NetProc(p95={netProc.P95:F1}/max={netProc.Max:F1}ms) ");
+        sb.Append($"NetProc(p95={netProc.P95:F1}/max={netProc.Max:F1}ms,pktMax={netSingle.Max:F1}ms,ageMax={netAge.Max:F1}ms) ");
         sb.Append($"CtrlAge(p95={ctrlAge.P95:F1}/max={ctrlAge.Max:F1}ms)");
         log(sb.ToString());
     }

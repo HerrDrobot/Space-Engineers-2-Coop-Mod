@@ -6,7 +6,7 @@ namespace SE2CoopMod;
 
 internal static class ModInfo
 {
-	public const string Version = "2.3.5";
+	public const string Version = "2.3.6";
 
 	public const string DefaultRepo = "HerrDrobot/Space-Engineers-2-Coop-Mod";
 

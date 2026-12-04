@@ -887,10 +887,402 @@ static class Program
         tthInst.StopHandling(true, false).GetAwaiter().GetResult();
         Console.WriteLine("ToolToolbarHandlerComponent.StopHandling ABI & deadlock guard: OK");
 
+        int pumpRc = RunPacketPumpBehavioralTests();
+        if (pumpRc != 0) return pumpRc;
+
         return 0;
     }
 
     private sealed class TestObsObj { }
+
+    private sealed class FakePacketSource : IPacketPumpSource
+    {
+        public readonly Queue<(GameServiceUser Peer, byte[] Data, Action? OnDispose)> Packets = new();
+        public int DisposedCount { get; private set; }
+
+        public void Enqueue(GameServiceUser peer, byte[] data, Action? onDispose = null)
+        {
+            Packets.Enqueue((peer, data, onDispose));
+        }
+
+        public bool TryReadNext(PacketSpanCallback onPacket)
+        {
+            if (Packets.Count == 0)
+                return false;
+
+            var (peer, data, onDispose) = Packets.Dequeue();
+            try
+            {
+                onPacket(peer, data);
+            }
+            finally
+            {
+                // Immediately wipe/invalidate source buffer after callback returns to prove zero span escape
+                Array.Fill(data, (byte)0xFF);
+                onDispose?.Invoke();
+                DisposedCount++;
+            }
+            return true;
+        }
+    }
+
+    private sealed class FakeClock
+    {
+        public long NowMs;
+        public long GetTicks() => NowMs * 1000L; // 1 tick = 1 microsecond, ticksPerSecond = 1_000_000
+    }
+
+    private static int RunPacketPumpBehavioralTests()
+    {
+        const long TicksPerSec = 1_000_000L;
+        var peerA = new GameServiceUser(Guid.Parse("11111111-1111-1111-1111-111111111111"));
+        var peerB = new GameServiceUser(Guid.Parse("22222222-2222-2222-2222-222222222222"));
+
+        // 1) Empty input, single packet, and normal burst: exact once & FIFO
+        {
+            var clock = new FakeClock { NowMs = 100 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(10.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            var src = new FakePacketSource();
+            var seen = new List<byte>();
+
+            var r0 = pump.Pump(src, (_, d) => { seen.Add(d[0]); return 1; });
+            if (r0.PacketsProcessed != 0 || r0.QueuedPacketsRemaining != 0)
+            {
+                Console.WriteLine("FAIL [Pump#1a]: Empty input should process 0 packets.");
+                return 60;
+            }
+
+            src.Enqueue(peerA, new byte[] { 10 });
+            var r1 = pump.Pump(src, (_, d) => { seen.Add(d[0]); return 2; });
+            if (r1.PacketsProcessed != 1 || r1.ChunksProcessed != 2 || seen.Count != 1 || seen[0] != 10)
+            {
+                Console.WriteLine("FAIL [Pump#1b]: Single packet mismatch.");
+                return 61;
+            }
+
+            src.Enqueue(peerA, new byte[] { 11 });
+            src.Enqueue(peerA, new byte[] { 12 });
+            src.Enqueue(peerA, new byte[] { 13 });
+            var rBurst = pump.Pump(src, (_, d) => { seen.Add(d[0]); return 1; });
+            if (rBurst.PacketsProcessed != 3 || !seen.SequenceEqual(new byte[] { 10, 11, 12, 13 }))
+            {
+                Console.WriteLine("FAIL [Pump#1c]: Burst FIFO order mismatch.");
+                return 62;
+            }
+        }
+
+        // 2) More packets than capacity limit: no overtaking, no loss, stops intake and resumes
+        {
+            var clock = new FakeClock { NowMs = 200 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(10.0, MaxQueuedPackets: 2, MaxQueuedBytes: 1024), clock.GetTicks, TicksPerSec);
+            var src = new FakePacketSource();
+            var seen = new List<byte>();
+
+            if (!pump.TryEnqueueDeferred(peerA, new byte[] { 1 }) ||
+                !pump.TryEnqueueDeferred(peerA, new byte[] { 2 }) ||
+                pump.TryEnqueueDeferred(peerA, new byte[] { 3 }))
+            {
+                Console.WriteLine("FAIL [Pump#2a]: Capacity limit of 2 packets was not enforced.");
+                return 63;
+            }
+            src.Enqueue(peerA, new byte[] { 3 });
+            src.Enqueue(peerA, new byte[] { 4 });
+
+            // Budget 1ms, each packet takes 2ms -> processes 1 packet from backlog, stops before 2nd, does NOT read src
+            var r1 = pump.Pump(src, (_, d) => { clock.NowMs += 11; seen.Add(d[0]); return 1; });
+            if (r1.PacketsProcessed != 1 || r1.QueuedPacketsRemaining != 1 || src.Packets.Count != 2)
+            {
+                Console.WriteLine($"FAIL [Pump#2b]: Expected 1 processed and 2 unread in source, got proc={r1.PacketsProcessed}, rem={r1.QueuedPacketsRemaining}, src={src.Packets.Count}.");
+                return 64;
+            }
+            var r2 = pump.Pump(src, (_, d) => { seen.Add(d[0]); return 1; });
+            if (r2.PacketsProcessed != 3 || !seen.SequenceEqual(new byte[] { 1, 2, 3, 4 }))
+            {
+                Console.WriteLine("FAIL [Pump#2c]: Resumed order/completeness mismatch.");
+                return 65;
+            }
+        }
+
+        // 3) Sustained input across multiple ticks: budget stop returns to engine instead of draining forever
+        {
+            var clock = new FakeClock { NowMs = 300 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(5.0, 16, 4096), clock.GetTicks, TicksPerSec);
+            var src = new FakePacketSource();
+            for (byte i = 1; i <= 6; i++) src.Enqueue(peerA, new[] { i });
+
+            var seen = new List<byte>();
+            var t1 = pump.Pump(src, (_, d) => { clock.NowMs += 3; seen.Add(d[0]); return 1; }); // 2 pkts -> 6ms >= 5ms -> stops
+            if (!t1.StoppedByBudget || t1.PacketsProcessed != 2 || src.Packets.Count != 4)
+            {
+                Console.WriteLine($"FAIL [Pump#3a]: Expected budget stop after 2 pkts, got proc={t1.PacketsProcessed}, stop={t1.StoppedByBudget}, src={src.Packets.Count}.");
+                return 66;
+            }
+            var t2 = pump.Pump(src, (_, d) => { clock.NowMs += 3; seen.Add(d[0]); return 1; });
+            var t3 = pump.Pump(src, (_, d) => { clock.NowMs += 3; seen.Add(d[0]); return 1; });
+            if (!seen.SequenceEqual(new byte[] { 1, 2, 3, 4, 5, 6 }) || t2.PacketsProcessed != 2 || t3.PacketsProcessed != 2)
+            {
+                Console.WriteLine("FAIL [Pump#3b]: Multi-tick drain mismatch.");
+                return 67;
+            }
+        }
+
+        // 4) Existing backlog + new packets: older data stays in front across multiple calls
+        {
+            var clock = new FakeClock { NowMs = 400 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(5.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            pump.TryEnqueueDeferred(peerA, new byte[] { 10 });
+            clock.NowMs += 7;
+            pump.TryEnqueueDeferred(peerA, new byte[] { 20 });
+
+            var src = new FakePacketSource();
+            src.Enqueue(peerA, new byte[] { 30 });
+            var seen = new List<byte>();
+
+            var r1 = pump.Pump(src, (_, d) => { clock.NowMs += 6; seen.Add(d[0]); return 1; });
+            if (r1.PacketsProcessed != 1 || r1.OldestQueuedAgeMs <= 0 || src.Packets.Count != 1)
+            {
+                Console.WriteLine("FAIL [Pump#4a]: Backlog should stay ahead of source and report age.");
+                return 68;
+            }
+            var r2 = pump.Pump(src, (_, d) => { seen.Add(d[0]); return 1; });
+            if (!seen.SequenceEqual(new byte[] { 10, 20, 30 }) || r2.QueuedPacketsRemaining != 0)
+            {
+                Console.WriteLine("FAIL [Pump#4b]: Backlog+new order mismatch.");
+                return 69;
+            }
+        }
+
+        // 5) Byte limit, varying packet sizes, and valid oversized single packet
+        {
+            var clock = new FakeClock { NowMs = 500 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(10.0, 16, MaxQueuedBytes: 10), clock.GetTicks, TicksPerSec);
+            if (!pump.TryEnqueueDeferred(peerA, new byte[6]) ||
+                pump.TryEnqueueDeferred(peerA, new byte[6])) // 6+6 > 10 -> must reject
+            {
+                Console.WriteLine("FAIL [Pump#5a]: Byte limit was not enforced.");
+                return 70;
+            }
+            if (!pump.TryEnqueueDeferred(peerA, new byte[4])) // 6+4 == 10 -> allowed
+            {
+                Console.WriteLine("FAIL [Pump#5b]: Exact byte boundary should fit.");
+                return 71;
+            }
+            pump.InvalidateSession();
+
+            // Single valid oversized packet (> MaxQueuedBytes=10) when queue empty is accepted once without truncation
+            var big = new byte[25];
+            big[0] = 0xAB;
+            big[24] = 0xCD;
+            if (!pump.TryEnqueueDeferred(peerA, big) || pump.TryEnqueueDeferred(peerA, new byte[1]))
+            {
+                Console.WriteLine("FAIL [Pump#5c]: Single oversized rule failed.");
+                return 72;
+            }
+            var src = new FakePacketSource();
+            int gotLen = 0;
+            byte first = 0, last = 0;
+            var r = pump.Pump(src, (_, d) => { gotLen = d.Length; first = d[0]; last = d[^1]; return 1; });
+            if (gotLen != 25 || first != 0xAB || last != 0xCD || r.OversizedSinglePackets != 0) // counted on enqueue
+            {
+                Console.WriteLine("FAIL [Pump#5d]: Oversized single packet corrupted.");
+                return 73;
+            }
+            if (pump.GetDiagnosticCounters().OversizedSinglePackets != 1)
+            {
+                Console.WriteLine("FAIL [Pump#5e]: OversizedSinglePackets counter mismatch.");
+                return 74;
+            }
+        }
+
+        // 6) One expensive atomic packet: no partial dispatch, duration overrun measured, further work deferred
+        {
+            var clock = new FakeClock { NowMs = 600 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(5.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            var src = new FakePacketSource();
+            src.Enqueue(peerA, new byte[] { 1 });
+            src.Enqueue(peerA, new byte[] { 2 });
+            var seen = new List<byte>();
+
+            var r1 = pump.Pump(src, (_, d) => { clock.NowMs += 25; seen.Add(d[0]); return 3; });
+            if (r1.PacketsProcessed != 1 || r1.ChunksProcessed != 3 || !r1.StoppedByBudget ||
+                Math.Abs(r1.MaxSinglePacketMs - 25.0) > 0.01 || src.Packets.Count != 1)
+            {
+                Console.WriteLine($"FAIL [Pump#6]: Expensive atomic packet handling mismatch (proc={r1.PacketsProcessed}, max={r1.MaxSinglePacketMs}).");
+                return 75;
+            }
+        }
+
+        // 7) Message dispose immediately after intake: deferred payload remains valid; buffers returned on success/clear
+        {
+            var clock = new FakeClock { NowMs = 700 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(10.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            byte[] original = { 42, 43, 44 };
+            pump.TryEnqueueDeferred(peerA, original);
+            Array.Fill(original, (byte)0x00); // Simulate caller/message disposal immediately after intake
+
+            byte[]? observed = null;
+            pump.Pump(new FakePacketSource(), (_, d) => { observed = d.ToArray(); return 1; });
+            if (observed == null || !observed.SequenceEqual(new byte[] { 42, 43, 44 }) || pump.QueuedByteCount != 0)
+            {
+                Console.WriteLine("FAIL [Pump#7]: Deferred payload did not survive caller buffer mutation/dispose.");
+                return 76;
+            }
+        }
+
+        // 8) Decoder/handler error: failing packet does not kill remaining queue; ProcessErrors tracked
+        {
+            var clock = new FakeClock { NowMs = 800 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(10.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            var src = new FakePacketSource();
+            src.Enqueue(peerA, new byte[] { 1 });
+            src.Enqueue(peerA, new byte[] { 99 }); // fails
+            src.Enqueue(peerA, new byte[] { 2 });
+
+            var ok = new List<byte>();
+            var errs = 0;
+            var r = pump.Pump(
+                src,
+                (_, d) =>
+                {
+                    if (d[0] == 99) throw new InvalidDataException("corrupt");
+                    ok.Add(d[0]);
+                    return 1;
+                },
+                _ => errs++);
+            if (r.ProcessErrors != 1 || errs != 1 || !ok.SequenceEqual(new byte[] { 1, 2 }) || pump.QueuedPacketCount != 0)
+            {
+                Console.WriteLine("FAIL [Pump#8]: Handler error handling mismatch.");
+                return 77;
+            }
+        }
+
+        // 9) Session/transport change during backlog & rejoin of same peer: old packets never applied to new session
+        {
+            var clock = new FakeClock { NowMs = 900 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(10.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            long gen1 = pump.CurrentGeneration;
+            pump.TryEnqueueDeferred(peerA, new byte[] { 77 }, gen1);
+            int dropped = pump.InvalidateSession();
+            long gen2 = pump.CurrentGeneration;
+            if (dropped != 1 || gen2 <= gen1 || pump.QueuedPacketCount != 0 || pump.QueuedByteCount != 0)
+            {
+                Console.WriteLine("FAIL [Pump#9a]: InvalidateSession did not drop old backlog.");
+                return 78;
+            }
+            if (pump.TryEnqueueDeferred(peerA, new byte[] { 88 }, expectedGeneration: gen1))
+            {
+                Console.WriteLine("FAIL [Pump#9b]: Stale generation enqueue should be rejected.");
+                return 79;
+            }
+            var src = new FakePacketSource();
+            src.Enqueue(peerA, new byte[] { 99 });
+            var seen = new List<byte>();
+            pump.Pump(src, (_, d) => { seen.Add(d[0]); return 1; });
+            if (!seen.SequenceEqual(new byte[] { 99 }))
+            {
+                Console.WriteLine("FAIL [Pump#9c]: Old session packets leaked into new session.");
+                return 80;
+            }
+        }
+
+        // 10) Multiple peers: InvalidatePeer drops only evicted peer, preserves other peers' FIFO backlog
+        {
+            var clock = new FakeClock { NowMs = 1000 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(10.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            pump.TryEnqueueDeferred(peerA, new byte[] { 1 });
+            pump.TryEnqueueDeferred(peerB, new byte[] { 2 });
+            pump.TryEnqueueDeferred(peerA, new byte[] { 3 });
+            pump.TryEnqueueDeferred(peerB, new byte[] { 4 });
+
+            int dropped = pump.InvalidatePeer(peerA);
+            if (dropped != 2 || pump.QueuedPacketCount != 2)
+            {
+                Console.WriteLine("FAIL [Pump#10a]: InvalidatePeer count mismatch.");
+                return 81;
+            }
+            var seen = new List<(GameServiceUser, byte)>();
+            pump.Pump(new FakePacketSource(), (p, d) => { seen.Add((p, d[0])); return 1; });
+            if (seen.Count != 2 || !seen[0].Equals((peerB, (byte)2)) || !seen[1].Equals((peerB, (byte)4)))
+            {
+                Console.WriteLine("FAIL [Pump#10b]: Valid peer backlog corrupted.");
+                return 82;
+            }
+        }
+
+        // 11) Replication-dependent sequence (Create -> Update -> Destroy) across budget split
+        {
+            var clock = new FakeClock { NowMs = 1100 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(4.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            var src = new FakePacketSource();
+            src.Enqueue(peerA, new byte[] { 1 }); // Create
+            src.Enqueue(peerA, new byte[] { 2 }); // Update
+            src.Enqueue(peerA, new byte[] { 3 }); // Destroy
+
+            var log = new List<string>();
+            bool created = false, destroyed = false;
+            int Handler(GameServiceUser _, ReadOnlySpan<byte> d)
+            {
+                clock.NowMs += 5; // triggers budget stop after every single packet
+                switch (d[0])
+                {
+                    case 1: created = true; log.Add("C"); break;
+                    case 2:
+                        if (!created || destroyed) throw new InvalidOperationException("Update out of order");
+                        log.Add("U");
+                        break;
+                    case 3:
+                        if (!created) throw new InvalidOperationException("Destroy before Create");
+                        destroyed = true;
+                        log.Add("D");
+                        break;
+                }
+                return 1;
+            }
+
+            pump.Pump(src, Handler);
+            pump.Pump(src, Handler);
+            pump.Pump(src, Handler);
+            if (!log.SequenceEqual(new[] { "C", "U", "D" }))
+            {
+                Console.WriteLine($"FAIL [Pump#11]: Dependency order broken: {string.Join(",", log)}");
+                return 83;
+            }
+        }
+
+        // 12) Diagnostics disabled vs enabled on real pump reports
+        {
+            CoopPerfDiagnostics.Reset();
+            CoopPerfDiagnostics.Enabled = false;
+            var clock = new FakeClock { NowMs = 1200 };
+            using var pump = new CoopPacketPump(new PacketPumpOptions(10.0, 8, 1024), clock.GetTicks, TicksPerSec);
+            var src = new FakePacketSource();
+            src.Enqueue(peerA, new byte[] { 5, 6, 7 });
+            var repDisabled = pump.Pump(src, (_, d) => { clock.NowMs += 2; return 2; });
+            CoopPerfDiagnostics.RecordPacketPumpRun(in repDisabled);
+            if (CoopPerfDiagnostics.GetSummary(PerfMetricKind.NetProcessFromRemoteMs).SampleCount != 0)
+            {
+                Console.WriteLine("FAIL [Pump#12a]: Disabled diagnostics recorded samples.");
+                return 84;
+            }
+
+            CoopPerfDiagnostics.Enabled = true;
+            src.Enqueue(peerA, new byte[] { 8, 9 });
+            var repEnabled = pump.Pump(src, (_, d) => { clock.NowMs += 4; return 3; });
+            CoopPerfDiagnostics.RecordPacketPumpRun(in repEnabled);
+            var sum = CoopPerfDiagnostics.GetSummary(PerfMetricKind.NetProcessFromRemoteMs);
+            var singleSum = CoopPerfDiagnostics.GetSummary(PerfMetricKind.PumpMaxSinglePacketMs);
+            CoopPerfDiagnostics.Enabled = false;
+            CoopPerfDiagnostics.Reset();
+            if (sum.SampleCount != 1 || singleSum.SampleCount != 1 || singleSum.Max < 3.9)
+            {
+                Console.WriteLine($"FAIL [Pump#12b]: Enabled diagnostics mismatch (count={sum.SampleCount}, singleMax={singleSum.Max}).");
+                return 85;
+            }
+        }
+
+        Console.WriteLine("CoopPacketPump 12/12 deterministic behavioral tests: OK");
+        return 0;
+    }
 
     public class MockTerminalInventoryProxy : DispatchProxy
     {

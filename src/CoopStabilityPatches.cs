@@ -303,7 +303,11 @@ public static class CoopStabilityPatches
     }
 
     internal static long CurrentSessionGeneration => Volatile.Read(ref _sessionGeneration);
-    internal static long AdvanceSessionGeneration() => Interlocked.Increment(ref _sessionGeneration);
+    internal static long AdvanceSessionGeneration()
+    {
+        InvalidateAllPacketPumps();
+        return Interlocked.Increment(ref _sessionGeneration);
+    }
 
     public static int CrashShieldCaughtCount => (int)Interlocked.Read(ref _crashShieldCaughtCount);
     public static int RuntimePatchesApplied { get; private set; }
@@ -2625,6 +2629,7 @@ public static class CoopStabilityPatches
 
             _gnsForgetPeerMethod?.Invoke(serverNetworkingComp, new object[] { peer });
             pendingClose?.Remove(peer);
+            InvalidatePeerInPacketPumps(peer);
 
             IPeerToPeerSession? comms = _gnsCommsField?.GetValue(serverNetworkingComp) as IPeerToPeerSession;
             if (comms != null)
@@ -4617,32 +4622,115 @@ public static class CoopStabilityPatches
         return arr;
     }
 
-    private sealed class DeferredOopPacket
+    private static readonly ConditionalWeakTable<object, CoopPacketPump> _packetPumps = new();
+    private static readonly object _activePacketPumpsLock = new();
+    private static readonly List<WeakReference<CoopPacketPump>> _activePacketPumps = new();
+
+    private sealed class EnginePacketPumpSource : IPacketPumpSource
     {
-        public GameServiceUser RemotePeer;
-        public byte[] Payload = Array.Empty<byte>();
+        private readonly IPeerToPeerSession _communication;
+
+        public EnginePacketPumpSource(IPeerToPeerSession communication)
+        {
+            _communication = communication;
+        }
+
+        public bool TryReadNext(PacketSpanCallback onPacket)
+        {
+            if (!_communication.TryReadNextMessage(1, out IPeerToPeerSession.Message message))
+                return false;
+
+            using (message)
+            {
+                onPacket(message.RemotePeer, message.GetContents());
+            }
+            return true;
+        }
     }
 
-    private static readonly ConditionalWeakTable<object, Queue<DeferredOopPacket>> _deferredOopPackets = new();
-    private const double OopProcessBudgetMs = 16.0;
-    private const int MaxDeferredOopPackets = 256;
+    internal static CoopPacketPump GetOrCreatePacketPump(object sessionComp)
+    {
+        return _packetPumps.GetValue(sessionComp, static _ =>
+        {
+            var pump = new CoopPacketPump(PacketPumpOptions.Default);
+            lock (_activePacketPumpsLock)
+            {
+                // Prune dead references opportunistically
+                for (int i = _activePacketPumps.Count - 1; i >= 0; i--)
+                {
+                    if (!_activePacketPumps[i].TryGetTarget(out CoopPacketPump? _))
+                    {
+                        _activePacketPumps.RemoveAt(i);
+                    }
+                }
+                _activePacketPumps.Add(new WeakReference<CoopPacketPump>(pump));
+            }
+            return pump;
+        });
+    }
 
     internal static int GetDeferredPacketCount(object sessionComp)
     {
         if (sessionComp == null) return 0;
-        if (_deferredOopPackets.TryGetValue(sessionComp, out Queue<DeferredOopPacket>? q))
-        {
-            lock (q) { return q.Count; }
-        }
-        return 0;
+        return _packetPumps.TryGetValue(sessionComp, out CoopPacketPump? pump) ? pump.QueuedPacketCount : 0;
     }
 
     internal static void ClearDeferredPackets(object sessionComp)
     {
         if (sessionComp == null) return;
-        if (_deferredOopPackets.TryGetValue(sessionComp, out Queue<DeferredOopPacket>? q))
+        if (_packetPumps.TryGetValue(sessionComp, out CoopPacketPump? pump))
         {
-            lock (q) { q.Clear(); }
+            pump.InvalidateSession();
+        }
+    }
+
+    internal static void InvalidateAllPacketPumps()
+    {
+        List<CoopPacketPump>? snapshot = null;
+        lock (_activePacketPumpsLock)
+        {
+            for (int i = _activePacketPumps.Count - 1; i >= 0; i--)
+            {
+                if (_activePacketPumps[i].TryGetTarget(out CoopPacketPump? pump))
+                {
+                    snapshot ??= new List<CoopPacketPump>(_activePacketPumps.Count);
+                    snapshot.Add(pump);
+                }
+                else
+                {
+                    _activePacketPumps.RemoveAt(i);
+                }
+            }
+        }
+        if (snapshot == null) return;
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            snapshot[i].InvalidateSession();
+        }
+    }
+
+    internal static void InvalidatePeerInPacketPumps(GameServiceUser peer)
+    {
+        List<CoopPacketPump>? snapshot = null;
+        lock (_activePacketPumpsLock)
+        {
+            for (int i = _activePacketPumps.Count - 1; i >= 0; i--)
+            {
+                if (_activePacketPumps[i].TryGetTarget(out CoopPacketPump? pump))
+                {
+                    snapshot ??= new List<CoopPacketPump>(_activePacketPumps.Count);
+                    snapshot.Add(pump);
+                }
+                else
+                {
+                    _activePacketPumps.RemoveAt(i);
+                }
+            }
+        }
+        if (snapshot == null) return;
+        for (int i = 0; i < snapshot.Count; i++)
+        {
+            snapshot[i].InvalidatePeer(peer);
         }
     }
 
@@ -4652,10 +4740,8 @@ public static class CoopStabilityPatches
             return;
 
         CoopPerfDiagnostics.RecordMainTickGap();
-        long tickStart = Stopwatch.GetTimestamp();
-        int packetsProcessed = 0;
-        int bytesProcessed = 0;
-        int chunksProcessed = 0;
+        PacketPumpRunReport report = default;
+        bool hasReport = false;
 
         try
         {
@@ -4665,112 +4751,32 @@ public static class CoopStabilityPatches
 
             _oopCompOverrideReplayAction?.Invoke(self);
 
-            Queue<DeferredOopPacket>? deferredQueue = null;
-            _deferredOopPackets.TryGetValue(self, out deferredQueue);
-
-            // 1. Drain any FIFO-deferred packets from previous tick first (preserving strict channel-1 ordering)
-            if (deferredQueue != null)
-            {
-                while (true)
+            CoopPacketPump pump = GetOrCreatePacketPump(self);
+            var source = new EnginePacketPumpSource(communication);
+            report = pump.Pump(
+                source,
+                (remotePeer, payload) =>
                 {
-                    DeferredOopPacket? pkt = null;
-                    lock (deferredQueue)
-                    {
-                        if (deferredQueue.Count > 0)
-                        {
-                            // Only respect budget between complete atomic packets after at least 1 packet runs,
-                            // unless backlog exceeds cap (in which case drain down to cap).
-                            if (packetsProcessed > 0 &&
-                                deferredQueue.Count <= MaxDeferredOopPackets &&
-                                CoopPerfDiagnostics.TicksToMs(Stopwatch.GetTimestamp() - tickStart) >= OopProcessBudgetMs)
-                            {
-                                break;
-                            }
-                            pkt = deferredQueue.Dequeue();
-                        }
-                    }
-                    if (pkt == null)
-                        break;
-
-                    object? transport = _oopCompTryGetTransportFunc?.Invoke(self, pkt.RemotePeer);
-                    if (transport != null)
-                    {
-                        chunksProcessed += ProcessOopPacket(transport, pkt.Payload);
-                    }
-                    packetsProcessed++;
-                    bytesProcessed += pkt.Payload.Length;
-                }
-            }
-
-            // 2. Read new packets from channel 1; if budget exceeded mid-burst, buffer remaining packets FIFO without dropping
-            while (communication.TryReadNextMessage(1, out IPeerToPeerSession.Message message))
-            {
-                using (message)
-                {
-                    ReadOnlySpan<byte> contents = message.GetContents();
-                    bool hasDeferredBacklog = deferredQueue != null && GetQueueCountUnsafe(deferredQueue) > 0;
-                    bool overBudget = packetsProcessed > 0 &&
-                                      CoopPerfDiagnostics.TicksToMs(Stopwatch.GetTimestamp() - tickStart) >= OopProcessBudgetMs;
-
-                    if (hasDeferredBacklog || overBudget)
-                    {
-                        deferredQueue ??= _deferredOopPackets.GetOrCreateValue(self);
-                        DeferredOopPacket? oldestToDrain = null;
-                        lock (deferredQueue)
-                        {
-                            if (deferredQueue.Count >= MaxDeferredOopPackets)
-                            {
-                                // Preserve strict channel-1 FIFO: drain oldest deferred packet BEFORE enqueuing the new one.
-                                oldestToDrain = deferredQueue.Dequeue();
-                            }
-                            deferredQueue.Enqueue(new DeferredOopPacket
-                            {
-                                RemotePeer = message.RemotePeer,
-                                Payload = contents.ToArray()
-                            });
-                        }
-                        if (oldestToDrain != null)
-                        {
-                            object? drainTransport = _oopCompTryGetTransportFunc?.Invoke(self, oldestToDrain.RemotePeer);
-                            if (drainTransport != null)
-                            {
-                                chunksProcessed += ProcessOopPacket(drainTransport, oldestToDrain.Payload);
-                            }
-                            packetsProcessed++;
-                            bytesProcessed += oldestToDrain.Payload.Length;
-                        }
-                        continue;
-                    }
-
-                    object? transport = _oopCompTryGetTransportFunc?.Invoke(self, message.RemotePeer);
+                    object? transport = _oopCompTryGetTransportFunc?.Invoke(self, remotePeer);
                     if (transport == null)
-                        continue;
+                        return 0;
 
-                    chunksProcessed += ProcessOopPacket(transport, contents);
-                    packetsProcessed++;
-                    bytesProcessed += contents.Length;
-                }
-            }
-
-            int remainingDeferred = deferredQueue != null ? GetQueueCountUnsafe(deferredQueue) : 0;
-            CoopPerfDiagnostics.SetPendingNetworkPackets(remainingDeferred);
-            if (packetsProcessed > 0)
-            {
-                CoopPerfDiagnostics.RecordSample(PerfMetricKind.NetPacketsPerTick, packetsProcessed);
-                CoopPerfDiagnostics.RecordSample(PerfMetricKind.NetBytesPerTick, bytesProcessed);
-                CoopPerfDiagnostics.RecordSample(PerfMetricKind.NetChunksPerTick, chunksProcessed);
-            }
-            CoopPerfDiagnostics.RecordDurationTicks(PerfMetricKind.NetProcessFromRemoteMs, tickStart, "ProcessFromRemote");
+                    return ProcessOopPacket(transport, payload);
+                },
+                ex => RecordShieldCatch("OutOfProcessPeerTransportSessionComponent.ProcessFromRemote", ex));
+            hasReport = true;
         }
         catch (Exception ex)
         {
             RecordShieldCatch("OutOfProcessPeerTransportSessionComponent.ProcessFromRemote", ex);
         }
-    }
-
-    private static int GetQueueCountUnsafe(Queue<DeferredOopPacket> q)
-    {
-        lock (q) { return q.Count; }
+        finally
+        {
+            if (hasReport)
+            {
+                CoopPerfDiagnostics.RecordPacketPumpRun(in report);
+            }
+        }
     }
 
     private static unsafe int ProcessOopPacket(object transport, ReadOnlySpan<byte> data)
