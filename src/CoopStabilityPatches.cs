@@ -110,6 +110,7 @@ public static class CoopStabilityPatches
     private static bool _controlPanelSortGridsPatchInstalled;
     private static bool _attachControlPanelPatchInstalled;
     private static bool _planetDiscoverableRawMaterialsPatchInstalled;
+    private static bool _toolsRenderShadowPatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -264,6 +265,17 @@ public static class CoopStabilityPatches
     private static FieldInfo? _pdBiomeDefinitionField;
     private static PropertyInfo? _biomeMaterialMapProp;
     private static PropertyInfo? _matMapMappingsProp;
+
+    // ToolsRenderAdapterComponent.OnToolCreated shadow-caster double-spawn guard (prevents FirstAssertionException on tool replication)
+    private static FieldInfo? _traShadowCasterEnabledField;
+    private static FieldInfo? _traShadowCasterRefField;
+    private static FieldInfo? _traPerspectiveField;
+    private static MethodInfo? _traTrySpawnShadowMethod;
+    private static MethodInfo? _traTryDespawnShadowMethod;
+    private static Type? _modelRenderBaseType;
+    private static MethodInfo? _entityTryGetMethod;
+    private static MethodInfo? _mrbSetHighlightOccluderMethod;
+    private static MethodInfo? _mrbSetCharPerspectiveMethod;
 
     // Pairing burst signature tracker (bounded at 128 signatures)
     private sealed class PairingSkipStat
@@ -2170,6 +2182,43 @@ public static class CoopStabilityPatches
                     }
                 }
             }
+
+            // 22. ToolsRenderAdapterComponent.OnToolCreated shadow-caster double-spawn guard
+            // Prevents FirstAssertionException ("Tool shadow caster already spawned") when replicated tools arrive before previous shadow caster despawned.
+            if (!_toolsRenderShadowPatchInstalled && _config.EnableCrashShield)
+            {
+                Type traType = typeof(Keen.Game2.Client.WorldObjects.Character.ToolsRenderAdapterComponent);
+                MethodInfo? onToolCreatedMethod = traType.GetMethod("OnToolCreated", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo? onToolCreatedRepl = typeof(CoopStabilityPatches).GetMethod(
+                    nameof(DetourToolsRenderOnToolCreated),
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                if (onToolCreatedMethod != null && onToolCreatedRepl != null)
+                {
+                    _traShadowCasterEnabledField = traType.GetField("_toolFirstPersonShadowCasterEnabled", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _traShadowCasterRefField = traType.GetField("_firstPersonToolShadowCaster", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _traPerspectiveField = traType.GetField("_toolPerspective", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _traTrySpawnShadowMethod = traType.GetMethod("TrySpawnFirstPersonToolShadowCaster", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _traTryDespawnShadowMethod = traType.GetMethod("TryDespawnFirstPersonToolShadowCaster", BindingFlags.NonPublic | BindingFlags.Instance);
+
+                    _modelRenderBaseType = AppDomain.CurrentDomain.GetAssemblies()
+                        .Select(a => a.GetType("Keen.VRage.Render.Components.ModelRenderBaseComponent", throwOnError: false))
+                        .FirstOrDefault(t => t != null);
+                    if (_modelRenderBaseType != null)
+                    {
+                        _entityTryGetMethod = typeof(Entity).GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                            .FirstOrDefault(m => m.Name == "TryGet" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                            ?.MakeGenericMethod(_modelRenderBaseType);
+                        _mrbSetHighlightOccluderMethod = _modelRenderBaseType.GetMethod("SetHighlightOccluder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        _mrbSetCharPerspectiveMethod = _modelRenderBaseType.GetMethod("SetCharacterPerspective", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    }
+
+                    if (CoopDetour.PatchMethod(onToolCreatedMethod, onToolCreatedRepl, "ToolsRenderAdapterComponent.OnToolCreated", _log))
+                    {
+                        RuntimePatchesApplied++;
+                        _toolsRenderShadowPatchInstalled = true;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2274,6 +2323,57 @@ public static class CoopStabilityPatches
             newIndex = list.Count;
         list.Insert(newIndex, item);
     }
+    private static void DetourToolsRenderOnToolCreated(
+        object self,
+        Keen.VRage.Multiplayer.Replications.FailureStrategies.SkipOnReplicationFail<Entity> tool)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            Entity? actualTool = tool;
+            if (actualTool == null)
+                return;
+
+            if (_entityTryGetMethod != null)
+            {
+                object? mrb = _entityTryGetMethod.Invoke(actualTool, null);
+                if (mrb != null)
+                {
+                    _mrbSetHighlightOccluderMethod?.Invoke(mrb, new object[] { true });
+                    object? perspective = _traPerspectiveField?.GetValue(self);
+                    if (perspective != null)
+                        _mrbSetCharPerspectiveMethod?.Invoke(mrb, new object[] { perspective });
+                }
+            }
+
+            if (_traShadowCasterEnabledField?.GetValue(self) is true)
+            {
+                if (_traShadowCasterRefField?.GetValue(self) is Keen.VRage.Core.Game.Utils.WeakEntityReference existingRef)
+                {
+                    Entity? existingEntity = existingRef.Entity;
+                    if (existingEntity != null)
+                    {
+                        RecordShieldCatch("ToolsRenderAdapterComponent.OnToolCreated (despawned stale shadow caster)", null);
+                        try
+                        {
+                            _traTryDespawnShadowMethod?.Invoke(self, new object[] { existingEntity });
+                        }
+                        catch { }
+                        _traShadowCasterRefField.SetValue(self, default(Keen.VRage.Core.Game.Utils.WeakEntityReference));
+                    }
+                }
+
+                _traTrySpawnShadowMethod?.Invoke(self, new object[] { actualTool });
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("ToolsRenderAdapterComponent.OnToolCreated", ex);
+        }
+    }
+
     private static HashSet<Keen.VRage.Voxels.Definitions.VoxelMaterialDefinition> DetourPlanetDiscoverableGetRawMaterials(object self)
     {
         try
@@ -4445,6 +4545,13 @@ public static class CoopStabilityPatches
         }
     }
 
+    private static FieldInfo? _uiToolbarVmField;
+    private static MethodInfo? _tbVmRefreshMethod;
+    private static FieldInfo? _btcModelField;
+    private static FieldInfo? _btcIndexField;
+    private static MethodInfo? _btrTryGetToolbarMethod;
+    private static int _cockpitToolbarRetryInFlight;
+
     public static void EnsureClientToolbarSynced(Session clientSession, Action<string> log)
     {
         try
@@ -4455,11 +4562,16 @@ public static class CoopStabilityPatches
             var tbState = clientSession.TryGet<PlayerToolbarStateSessionComponent>();
             var players = clientSession.TryGet<ClientPlayersSessionComponent>();
             var ppdCli = clientSession.TryGet<InProcessPerPlayerDataClientSessionComponent>();
-            if (tbState == null || players == null || ppdCli == null || _tbCliDataField == null || _tbCliSyncTilesMethod == null)
+            if (players == null || ppdCli == null)
                 return;
 
             IdentityId localId = players.LocalPlayerIdentity;
             if (!localId.IsValid())
+                return;
+
+            ReconcileCockpitToolbar(clientSession, ppdCli, localId, log);
+
+            if (tbState == null || _tbCliDataField == null || _tbCliSyncTilesMethod == null)
                 return;
 
             if (LookupRealPerPlayerData(ppdCli, typeof(ToolbarPerPlayerData), localId) is not ToolbarPerPlayerData realData)
@@ -4498,6 +4610,118 @@ public static class CoopStabilityPatches
         {
             RecordShieldCatch("EnsureClientToolbarSynced", ex);
         }
+    }
+
+    private static void ReconcileCockpitToolbar(
+        Session clientSession,
+        InProcessPerPlayerDataClientSessionComponent ppdCli,
+        IdentityId localId,
+        Action<string> log)
+    {
+        try
+        {
+            var controlData = ppdCli.GetPerPlayerData<Keen.Game2.Simulation.GameSystems.Control.ControlPerPlayerData>(localId);
+            Entity? controlled = controlData?.LastControlledEntity;
+            if (controlled == null || controlled.Scene == null)
+                return;
+
+            var cockpitCtrl = controlled.TryGet<Keen.Game2.Client.WorldObjects.CubeBlocks.Cockpit.CockpitControllableComponent>();
+            var blockTbCtrl = controlled.TryGet<Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent>();
+            if (cockpitCtrl == null && blockTbCtrl == null)
+                return;
+
+            _uiToolbarVmField ??= typeof(Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent)
+                .GetField("_toolbarVm", BindingFlags.NonPublic | BindingFlags.Instance);
+            _tbVmRefreshMethod ??= typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
+                .GetMethod("RefreshToolbar", BindingFlags.NonPublic | BindingFlags.Instance);
+            _btcModelField ??= typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
+                .GetField("_toolbarModel", BindingFlags.NonPublic | BindingFlags.Instance);
+            _btcIndexField ??= typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
+                .GetField("_toolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance);
+            _btrTryGetToolbarMethod ??= typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarReplicationSessionComponent)
+                .GetMethod("TryGetToolbar", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Entity), typeof(int) }, null);
+
+            var inGameUi = clientSession.TryGet<Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent>();
+            var tbVm = inGameUi != null ? _uiToolbarVmField?.GetValue(inGameUi) as Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel : null;
+            object? tbModel = blockTbCtrl != null ? _btcModelField?.GetValue(blockTbCtrl) : null;
+            int tilesCount = blockTbCtrl?.Tiles?.Count ?? -1;
+            int tbIdx = blockTbCtrl != null && _btcIndexField?.GetValue(blockTbCtrl) is int idx ? idx : 0;
+
+            LogOnce("cockpit_tb_diag_" + controlled.GetHashCode(),
+                $"[CockpitToolbarDiag] cockpit={cockpitCtrl != null}, blockTbCtrl={blockTbCtrl != null}, modelNull={tbModel == null}, tiles={tilesCount}, tbVmNull={tbVm == null}, tbVmVisible={tbVm?.Visible}, vmTiles={tbVm?.ToolbarTileViewModels?.Count ?? -1}");
+
+            if (blockTbCtrl != null && (tbModel == null || tilesCount == 0) && _btrTryGetToolbarMethod != null)
+            {
+                var btr = clientSession.TryGet<Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarReplicationSessionComponent>();
+                if (btr != null && Interlocked.CompareExchange(ref _cockpitToolbarRetryInFlight, 1, 0) == 0)
+                {
+                    _ = System.Threading.Tasks.Task.Run(async () =>
+                    {
+                        try
+                        {
+                            if (_btrTryGetToolbarMethod.Invoke(btr, new object[] { controlled, tbIdx }) is
+                                Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel> vrTask)
+                            {
+                                var model = await AwaitVrageTaskWithResultAsync(vrTask);
+                                if (model != null)
+                                {
+                                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                                    {
+                                        try
+                                        {
+                                            _btcModelField?.SetValue(blockTbCtrl, model);
+                                            if (blockTbCtrl.Tiles.Count == 0 && model.Tiles.Count > 0)
+                                            {
+                                                foreach (var row in model.Tiles)
+                                                    blockTbCtrl.Tiles.Add(row);
+                                            }
+                                            if (tbVm != null)
+                                                _tbVmRefreshMethod?.Invoke(tbVm, null);
+                                            LogOnce("cockpit_tb_repaired_" + controlled.GetHashCode(),
+                                                $"[CockpitToolbarFix] Populated BlockToolbarModel ({model.Tiles.Count} rows) for cockpit.");
+                                        }
+                                        catch (Exception uiEx)
+                                        {
+                                            RecordShieldCatch("ReconcileCockpitToolbar.UIUpdate", uiEx);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            RecordShieldCatch("ReconcileCockpitToolbar.Retry", ex);
+                        }
+                        finally
+                        {
+                            Interlocked.Exchange(ref _cockpitToolbarRetryInFlight, 0);
+                        }
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("ReconcileCockpitToolbar", ex);
+        }
+    }
+
+    private static System.Threading.Tasks.Task<T?> AwaitVrageTaskWithResultAsync<T>(Keen.VRage.Library.Threading.Task<T> task) where T : class
+    {
+        var tcs = new System.Threading.Tasks.TaskCompletionSource<T?>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+        var awaiter = task.GetAwaiter();
+        if (awaiter.IsCompleted)
+        {
+            try { tcs.SetResult(awaiter.GetResult()); }
+            catch (Exception ex) { tcs.SetException(ex); }
+            return tcs.Task;
+        }
+        awaiter.OnCompleted(() =>
+        {
+            try { tcs.SetResult(awaiter.GetResult()); }
+            catch (Exception ex) { tcs.SetException(ex); }
+        });
+        return tcs.Task;
     }
 
     private static void DetourFilterAndSendCommandBuffer(object self, object localCommandBuffer)

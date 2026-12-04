@@ -373,6 +373,26 @@ static class Program
             Console.WriteLine("PlanetDiscoverable.get_RawMaterials null-biome CrashShield: OK");
         }
 
+        // Test ToolsRenderAdapterComponent.OnToolCreated shadow-caster double-spawn guard
+        {
+            var traType = typeof(Keen.Game2.Client.WorldObjects.Character.ToolsRenderAdapterComponent);
+            var tra = RuntimeHelpers.GetUninitializedObject(traType);
+            traType.GetField("_toolFirstPersonShadowCasterEnabled", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tra, true);
+            var fakeTool = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+            var onToolCreated = traType.GetMethod("OnToolCreated", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var skipWrap = Activator.CreateInstance(
+                typeof(Keen.VRage.Multiplayer.Replications.FailureStrategies.SkipOnReplicationFail<Entity>),
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                null,
+                new object[] { fakeTool },
+                null);
+            long beforeCatches = CoopStabilityPatches.CrashShieldCaughtCount;
+            onToolCreated.Invoke(tra, new[] { skipWrap });
+            if (CoopStabilityPatches.CrashShieldCaughtCount <= beforeCatches)
+                return 28;
+            Console.WriteLine("ToolsRenderAdapterComponent.OnToolCreated shadow-caster guard: OK");
+        }
+
         Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
         return 0;
     }

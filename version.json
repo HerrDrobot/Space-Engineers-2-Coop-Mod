@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.12",
-    "tag":  "v2.3.12",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.12.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.12/SE2-Coop4P-Freunde-v2.3.12.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.12",
-    "zipSha256":  "D156C2318498CC17079D2FA0B0A1C6D64FC6B793D5A47D268FF0415348D5927C",
-    "dllSha256":  "4D51CB9629A7448136C12ABE3E61DEE6227117EE2513FEC16DB4E6F5152BA3FB",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.12 (Add CrashShield for PlanetDiscoverable.get_RawMaterials null-biome MapScreen crash)",
-    "publishedAt":  "2026-12-04T23:08:14Z"
+    "version":  "2.3.13",
+    "tag":  "v2.3.13",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.13.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.13/SE2-Coop4P-Freunde-v2.3.13.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.13",
+    "zipSha256":  "41FD1AE6D3D65280277F5AF6242EF5C2EDD0671CBF5E373C8E9F096746087845",
+    "dllSha256":  "BDDCB8EACE203760FE5406843CCDAB44BEAE7289494A7E847165CCFED9DF5642",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.13 (Add Cockpit BlockToolbarControllerComponent reconciler + ToolsRenderAdapterComponent.OnToolCreated shadow-caster CrashShield)",
+    "publishedAt":  "2026-12-04T23:25:12Z"
 }
