@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.10",
-    "tag":  "v2.3.10",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.10.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.10/SE2-Coop4P-Freunde-v2.3.10.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.10",
-    "zipSha256":  "8328A28FF6C572856DA1ED51EAC55020AE60FE2EECD0AA9806480D8048681EE5",
-    "dllSha256":  "4B8C1B7DE44C4371873434A21EBEA02B067104EA9AC2A31B6728551FF4E545C8",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.10 (Save diagnostic reports to Desktop\\SE2Coop_Report when folder exists)",
-    "publishedAt":  "2026-12-04T22:59:19Z"
+    "version":  "2.3.11",
+    "tag":  "v2.3.11",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.11.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.11/SE2-Coop4P-Freunde-v2.3.11.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.11",
+    "zipSha256":  "67B3554257C09B8826332BA16CA530186D47D76600B49480147E95B0462EF722",
+    "dllSha256":  "531DFF97B9AB7F06D782C467CCEFA564298F8E3C6E58874177F9FDFE12E416C8",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.11 (Add CrashShield for ControlPanelViewModel.AttachControlPanelModel NetworkStoryRemoteFaultException)",
+    "publishedAt":  "2026-12-04T23:02:08Z"
 }

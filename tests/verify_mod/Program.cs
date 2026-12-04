@@ -345,6 +345,21 @@ static class Program
             return 23;
         Console.WriteLine("CoopDetour.ReapplyIfTierPromoted check: OK");
 
+        // Test ControlPanelViewModel.AttachControlPanelModel x64 ABI & CrashShield
+        {
+            var cpVmType = typeof(Keen.Game2.Client.UI.TerminalScreen.ControlPanel.ControlPanelViewModel);
+            var cpVmInst = RuntimeHelpers.GetUninitializedObject(cpVmType);
+            var attachMethod = cpVmType.GetMethod("AttachControlPanelModel", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+            long beforeCatches = CoopStabilityPatches.CrashShieldCaughtCount;
+            var task = (Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.StreamedUI.Terminal.ControlPanel.ControlPanelListModel>)
+                attachMethod.Invoke(cpVmInst, new object?[] { null })!;
+            if (task.GetAwaiter().GetResult() != null)
+                return 24;
+            if (CoopStabilityPatches.CrashShieldCaughtCount <= beforeCatches)
+                return 25;
+            Console.WriteLine("ControlPanelViewModel.AttachControlPanelModel x64 ABI & CrashShield: OK");
+        }
+
         Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
         return 0;
     }

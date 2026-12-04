@@ -108,6 +108,7 @@ public static class CoopStabilityPatches
     private static bool _toolStopHandlingPatchInstalled;
     private static bool _controlDataHookInstalled;
     private static bool _controlPanelSortGridsPatchInstalled;
+    private static bool _attachControlPanelPatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -250,6 +251,12 @@ public static class CoopStabilityPatches
     private static PropertyInfo? _cpGridEntityIdProp;
     private static PropertyInfo? _cpGridDisplayNameProp;
     private static MethodInfo? _cpGridsMoveMethod;
+
+    // ControlPanelViewModel.AttachControlPanelModel async NetworkStoryRemoteFaultException CrashShield
+    private delegate Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.StreamedUI.Terminal.ControlPanel.ControlPanelListModel?> AttachControlPanelOrigDelegate(
+        object self,
+        Keen.VRage.DCS.Components.Entity entity);
+    private static AttachControlPanelOrigDelegate? _origAttachControlPanelModel;
 
     // Pairing burst signature tracker (bounded at 128 signatures)
     private sealed class PairingSkipStat
@@ -2065,6 +2072,73 @@ public static class CoopStabilityPatches
                     }
                 }
             }
+
+            // 20. ControlPanelViewModel.AttachControlPanelModel(Entity) async NetworkStoryRemoteFaultException CrashShield
+            // Prevents unhandled BinarySerializationException/NetworkStoryRemoteFaultException from crashing AttachedViewModel.RequestDisposable when opening Control Panel in Co-op.
+            if (!_attachControlPanelPatchInstalled && _config.EnableCrashShield)
+            {
+                Type cpVmType = typeof(Keen.Game2.Client.UI.TerminalScreen.ControlPanel.ControlPanelViewModel);
+                MethodInfo? attachMethod = cpVmType.GetMethod(
+                    "AttachControlPanelModel",
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
+                    null,
+                    new[] { typeof(Keen.VRage.DCS.Components.Entity) },
+                    null);
+                Type? smType = attachMethod?.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>()?.StateMachineType;
+                MethodInfo? attachRepl = typeof(AttachControlPanelModelDetourTarget).GetMethod(
+                    nameof(AttachControlPanelModelDetourTarget.Detour),
+                    BindingFlags.Public | BindingFlags.Instance);
+
+                if (attachMethod != null && smType != null && attachRepl != null)
+                {
+                    Type retTaskType = attachMethod.ReturnType;
+                    Type builderType = smType.GetField("<>t__builder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.FieldType;
+                    MethodInfo createBuilder = builderType.GetMethod("Create", BindingFlags.Public | BindingFlags.Static)!;
+                    MethodInfo startBuilder = builderType.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                        .First(m => m.Name == "Start" && m.IsGenericMethodDefinition)
+                        .MakeGenericMethod(smType);
+                    MethodInfo getTask = builderType.GetProperty("Task", BindingFlags.Public | BindingFlags.Instance)!.GetGetMethod()!;
+
+                    var dmAcp = new DynamicMethod(
+                        "SE2Coop_StartAttachControlPanelModel",
+                        retTaskType,
+                        new[] { typeof(object), typeof(Keen.VRage.DCS.Components.Entity) },
+                        cpVmType.Module,
+                        skipVisibility: true);
+                    ILGenerator ilAcp = dmAcp.GetILGenerator();
+                    LocalBuilder smLoc = ilAcp.DeclareLocal(smType);
+                    ilAcp.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilAcp.Emit(OpCodes.Initobj, smType);
+                    ilAcp.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilAcp.Emit(OpCodes.Call, createBuilder);
+                    ilAcp.Emit(OpCodes.Stfld, smType.GetField("<>t__builder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilAcp.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilAcp.Emit(OpCodes.Ldarg_0);
+                    ilAcp.Emit(OpCodes.Castclass, cpVmType);
+                    ilAcp.Emit(OpCodes.Stfld, smType.GetField("<>4__this", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilAcp.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilAcp.Emit(OpCodes.Ldarg_1);
+                    ilAcp.Emit(OpCodes.Stfld, smType.GetField("entity", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilAcp.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilAcp.Emit(OpCodes.Ldc_I4_M1);
+                    ilAcp.Emit(OpCodes.Stfld, smType.GetField("<>1__state", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilAcp.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilAcp.Emit(OpCodes.Ldflda, smType.GetField("<>t__builder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilAcp.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilAcp.Emit(OpCodes.Call, startBuilder);
+                    ilAcp.Emit(OpCodes.Ldloca_S, smLoc);
+                    ilAcp.Emit(OpCodes.Ldflda, smType.GetField("<>t__builder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!);
+                    ilAcp.Emit(OpCodes.Call, getTask);
+                    ilAcp.Emit(OpCodes.Ret);
+
+                    _origAttachControlPanelModel = (AttachControlPanelOrigDelegate)dmAcp.CreateDelegate(typeof(AttachControlPanelOrigDelegate));
+                    if (CoopDetour.PatchMethod(attachMethod, attachRepl, "ControlPanelViewModel.AttachControlPanelModel", _log))
+                    {
+                        RuntimePatchesApplied++;
+                        _attachControlPanelPatchInstalled = true;
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2169,6 +2243,35 @@ public static class CoopStabilityPatches
             newIndex = list.Count;
         list.Insert(newIndex, item);
     }
+    private sealed class AttachControlPanelModelDetourTarget
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.StreamedUI.Terminal.ControlPanel.ControlPanelListModel?> Detour(
+            Keen.VRage.DCS.Components.Entity entity)
+        {
+            return DetourAttachControlPanelModel(this, entity);
+        }
+    }
+
+    private static async Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.StreamedUI.Terminal.ControlPanel.ControlPanelListModel?> DetourAttachControlPanelModel(
+        object self,
+        Keen.VRage.DCS.Components.Entity entity)
+    {
+        if (self == null || _origAttachControlPanelModel == null)
+            return null;
+
+        try
+        {
+            await Keen.VRage.Library.Threading.Task.SetLifetime(new object());
+            return await _origAttachControlPanelModel(self, entity);
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("ControlPanelViewModel.AttachControlPanelModel", ex);
+            return null;
+        }
+    }
+
     private sealed class TransferItemDetourTarget
     {
         [MethodImpl(MethodImplOptions.NoInlining)]
