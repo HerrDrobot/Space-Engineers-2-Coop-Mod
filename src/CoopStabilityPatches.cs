@@ -4550,15 +4550,35 @@ public static class CoopStabilityPatches
     private static FieldInfo? _thToolbarField;
     private static FieldInfo? _tbVmStateHandlerField;
     private static FieldInfo? _tbVmHandlerField;
+    private static FieldInfo? _tbVmCurIndexField;
+    private static FieldInfo? _tbVmCurrentTilesField;
+    private static MethodInfo? _tbVmSelectToolbarMethod;
     private static FieldInfo? _tbIhIsActiveField;
+    private static MethodInfo? _tbIhSetActiveMethod;
     private static FieldInfo? _tbIhObserverField;
+    private static FieldInfo? _tbIhBlockersField;
+    private static MethodInfo? _tbIhActivateMethod;
     private static FieldInfo? _btcAdapterField;
     private static PropertyInfo? _btcAdapterObservedProp;
-    private static MethodInfo? _tbVmRefreshMethod;
+    private static FieldInfo? _btcMappingField;
     private static FieldInfo? _btcModelField;
     private static FieldInfo? _btcIndexField;
     private static MethodInfo? _btrTryGetToolbarMethod;
-    private static int _cockpitToolbarRetryInFlight;
+    private static MethodInfo? _btrDetachMethod;
+    private static Keen.VRage.Library.Utils.StringId _toolsToolbarTag;
+    private static Keen.VRage.Library.Utils.StringId _toolbarInputKindTag;
+
+    private readonly record struct CockpitToolbarRetryKey(long SessionGen, int CockpitHash, int ToolbarIndex);
+    private sealed class CockpitToolbarRetryState
+    {
+        public bool InFlight;
+        public int Attempts;
+        public long LastAttemptTickMs;
+    }
+    private static readonly Dictionary<CockpitToolbarRetryKey, CockpitToolbarRetryState> _cockpitToolbarRetries = new();
+    private static long _cockpitRetriesSessionGen = -1;
+    private const int MaxCockpitToolbarRetries = 5;
+    private const long CockpitToolbarRetryCooldownMs = 1000;
 
     public static void EnsureClientToolbarSynced(Session clientSession, Action<string> log)
     {
@@ -4577,7 +4597,7 @@ public static class CoopStabilityPatches
             if (!localId.IsValid())
                 return;
 
-            ReconcileCockpitToolbar(clientSession, ppdCli, localId, log);
+            ReconcileCockpitToolbar(clientSession, players, localId, log);
 
             if (tbState == null || _tbCliDataField == null || _tbCliSyncTilesMethod == null)
                 return;
@@ -4620,129 +4640,257 @@ public static class CoopStabilityPatches
         }
     }
 
+    private static void EnsureCockpitToolbarReflectionInitialized()
+    {
+        if (_uiToolbarVmField != null)
+            return;
+
+        _uiToolbarVmField = typeof(Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent)
+            .GetField("_toolbarVm", BindingFlags.NonPublic | BindingFlags.Instance);
+        _uiToolbarHostField = typeof(Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent)
+            .GetField("_toolbarHost", BindingFlags.NonPublic | BindingFlags.Instance);
+        _thToolbarField = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarHostScreenViewModel)
+            .GetField("_toolbar", BindingFlags.NonPublic | BindingFlags.Instance);
+        _tbVmStateHandlerField = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
+            .GetField("_toolbarStateHandler", BindingFlags.NonPublic | BindingFlags.Instance);
+        _tbVmHandlerField = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
+            .GetField("_toolbarHandler", BindingFlags.NonPublic | BindingFlags.Instance);
+        _tbVmCurIndexField = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
+            .GetField("_curToolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance);
+        _tbVmCurrentTilesField = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
+            .GetField("_currentToolbarTiles", BindingFlags.NonPublic | BindingFlags.Instance);
+        _tbVmSelectToolbarMethod = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
+            .GetMethod("SelectToolbar", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(int), typeof(bool) }, null);
+
+        Type tbIhType = typeof(Keen.Game2.Client.GameSystems.PlayerControl.PlayerInput.InputHandlers.ToolbarInputHandlerComponent);
+        _tbIhIsActiveField = tbIhType.GetField("_isToolbarActive", BindingFlags.NonPublic | BindingFlags.Instance);
+        _tbIhSetActiveMethod = tbIhType.GetProperty("IsToolbarActive", BindingFlags.Public | BindingFlags.Instance)?.GetSetMethod(true);
+        _tbIhObserverField = tbIhType.GetField("_observerControllable", BindingFlags.NonPublic | BindingFlags.Instance);
+        _tbIhBlockersField = tbIhType.GetField("_blockers", BindingFlags.NonPublic | BindingFlags.Instance);
+        _tbIhActivateMethod = tbIhType.GetMethod("ActivateToolbar", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+        Type btcType = typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent);
+        _btcAdapterField = btcType.GetField("_adapter", BindingFlags.NonPublic | BindingFlags.Instance);
+        _btcAdapterObservedProp = _btcAdapterField?.FieldType
+            .GetProperty("ObservedEntity", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        _btcMappingField = btcType.GetField("_mapping", BindingFlags.NonPublic | BindingFlags.Instance);
+        _btcModelField = btcType.GetField("_toolbarModel", BindingFlags.NonPublic | BindingFlags.Instance);
+        _btcIndexField = btcType.GetField("_toolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance);
+
+        Type btrType = typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarReplicationSessionComponent);
+        _btrTryGetToolbarMethod = btrType.GetMethod("TryGetToolbar", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Entity), typeof(int) }, null);
+        _btrDetachMethod = btrType.GetMethod("Detach", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Entity), typeof(int) }, null);
+        _toolsToolbarTag = Keen.VRage.Library.Utils.StringId.Get("ToolsToolbar");
+        _toolbarInputKindTag = Keen.VRage.Library.Utils.StringId.Get("Toolbar");
+    }
+
+    internal static (Keen.Game2.Client.WorldObjects.CubeBlocks.Cockpit.CockpitControllableComponent CockpitCtrl, Entity? InputHandler)?
+        ResolveActiveCockpitPair(Keen.Game2.Client.GameSystems.PlayerControl.PlayerControllerComponent? pcc)
+    {
+        if (pcc == null)
+            return null;
+
+        var list = pcc.ControlledEntities;
+        for (int i = list.Count - 1; i >= 0; i--)
+        {
+            var pair = list[i];
+            if (pair.Controllable is Keen.Game2.Client.WorldObjects.CubeBlocks.Cockpit.CockpitControllableComponent cockpitCtrl)
+                return (cockpitCtrl, pair.InputHandler);
+        }
+        return null;
+    }
+
+    internal static int ResolveCockpitToolbarIndex(
+        Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent blockTbCtrl,
+        Entity cockpitEntity)
+    {
+        EnsureCockpitToolbarReflectionInitialized();
+        if (_btcMappingField?.GetValue(blockTbCtrl) is not Keen.VRage.Multiplayer.Sessions.IReplicationMapping mapping)
+            return -1;
+
+        var serverComp = mapping.GetServerComposite(cockpitEntity.GetComposition());
+        if (serverComp == null)
+            return -1;
+
+        return Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarServerComponent.TryGetToolbarIndex(serverComp, _toolsToolbarTag);
+    }
+
+    internal static bool EnsureToolbarScreenSelectedPage(
+        Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel tbVm,
+        Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent blockTbCtrl)
+    {
+        EnsureCockpitToolbarReflectionInitialized();
+        if (tbVm == null || blockTbCtrl == null)
+            return false;
+
+        if (!ReferenceEquals(_tbVmStateHandlerField?.GetValue(tbVm), blockTbCtrl))
+            return false;
+
+        int providerCount = blockTbCtrl.Tiles.Count;
+        if (providerCount <= 0 || _tbVmCurIndexField == null || _tbVmSelectToolbarMethod == null)
+            return false;
+
+        int curIdx = (int)_tbVmCurIndexField.GetValue(tbVm)!;
+        if (curIdx < 0 || curIdx >= providerCount)
+        {
+            _tbVmSelectToolbarMethod.Invoke(tbVm, new object[] { 0, false });
+            return true;
+        }
+
+        if (tbVm.ToolbarTileViewModels.Count == 0)
+        {
+            // Re-bind _currentToolbarTiles to _toolbars[curIdx] without changing the user's selected page or triggering a slot.
+            _tbVmCurIndexField.SetValue(tbVm, -1);
+            _tbVmSelectToolbarMethod.Invoke(tbVm, new object[] { curIdx, false });
+            return true;
+        }
+
+        return false;
+    }
+
+    private static Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel? GetActiveToolbarViewModel(
+        Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent? inGameUi)
+    {
+        if (inGameUi == null)
+            return null;
+        var vm = _uiToolbarVmField?.GetValue(inGameUi) as Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel;
+        if (vm == null && _uiToolbarHostField?.GetValue(inGameUi) is object tbHost)
+            vm = _thToolbarField?.GetValue(tbHost) as Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel;
+        return vm;
+    }
+
     private static void ReconcileCockpitToolbar(
         Session clientSession,
-        InProcessPerPlayerDataClientSessionComponent ppdCli,
+        ClientPlayersSessionComponent players,
         IdentityId localId,
         Action<string> log)
     {
         try
         {
-            _uiToolbarVmField ??= typeof(Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent)
-                .GetField("_toolbarVm", BindingFlags.NonPublic | BindingFlags.Instance);
-            _uiToolbarHostField ??= typeof(Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent)
-                .GetField("_toolbarHost", BindingFlags.NonPublic | BindingFlags.Instance);
-            _thToolbarField ??= typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarHostScreenViewModel)
-                .GetField("_toolbar", BindingFlags.NonPublic | BindingFlags.Instance);
-            _tbVmStateHandlerField ??= typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
-                .GetField("_toolbarStateHandler", BindingFlags.NonPublic | BindingFlags.Instance);
-            _tbVmHandlerField ??= typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
-                .GetField("_toolbarHandler", BindingFlags.NonPublic | BindingFlags.Instance);
-            _tbIhIsActiveField ??= typeof(Keen.Game2.Client.GameSystems.PlayerControl.PlayerInput.InputHandlers.ToolbarInputHandlerComponent)
-                .GetField("_isToolbarActive", BindingFlags.NonPublic | BindingFlags.Instance);
-            _tbIhObserverField ??= typeof(Keen.Game2.Client.GameSystems.PlayerControl.PlayerInput.InputHandlers.ToolbarInputHandlerComponent)
-                .GetField("_observerControllable", BindingFlags.NonPublic | BindingFlags.Instance);
-            _btcAdapterField ??= typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
-                .GetField("_adapter", BindingFlags.NonPublic | BindingFlags.Instance);
-            _btcAdapterObservedProp ??= _btcAdapterField?.FieldType
-                .GetProperty("ObservedEntity", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            _tbVmRefreshMethod ??= typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
-                .GetMethod("RefreshToolbar", BindingFlags.NonPublic | BindingFlags.Instance);
-            _btcModelField ??= typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
-                .GetField("_toolbarModel", BindingFlags.NonPublic | BindingFlags.Instance);
-            _btcIndexField ??= typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
-                .GetField("_toolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance);
-            _btrTryGetToolbarMethod ??= typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarReplicationSessionComponent)
-                .GetMethod("TryGetToolbar", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Entity), typeof(int) }, null);
-
-            var inGameUi = clientSession.TryGet<Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent>();
-            var tbVm = inGameUi != null ? _uiToolbarVmField?.GetValue(inGameUi) as Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel : null;
-            if (tbVm == null && inGameUi != null && _uiToolbarHostField?.GetValue(inGameUi) is object tbHost)
+            EnsureCockpitToolbarReflectionInitialized();
+            long sessionGen = CurrentSessionGeneration;
+            if (_cockpitRetriesSessionGen != sessionGen)
             {
-                tbVm = _thToolbarField?.GetValue(tbHost) as Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel;
-            }
-            object? stateHandler = tbVm != null ? _tbVmStateHandlerField?.GetValue(tbVm) : null;
-            object? tbHandler = tbVm != null ? _tbVmHandlerField?.GetValue(tbVm) : null;
-            bool isPlayerTb = stateHandler is PlayerToolbarStateSessionComponent;
-
-            var blockTbCtrl = stateHandler as Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent;
-            Entity? controlled = null;
-            if (blockTbCtrl != null && _btcAdapterField?.GetValue(blockTbCtrl) is object adapterObj)
-            {
-                controlled = _btcAdapterObservedProp?.GetValue(adapterObj) as Entity;
-            }
-            if (controlled == null)
-            {
-                var controlData = LookupRealPerPlayerData(ppdCli, typeof(Keen.Game2.Simulation.GameSystems.Control.ControlPerPlayerData), localId)
-                    as Keen.Game2.Simulation.GameSystems.Control.ControlPerPlayerData;
-                controlled = controlData?.LastControlledEntity;
-                if (controlled != null && blockTbCtrl == null)
-                    blockTbCtrl = controlled.TryGet<Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent>();
+                _cockpitToolbarRetries.Clear();
+                _cockpitRetriesSessionGen = sessionGen;
             }
 
-            {
-                object? obsCtrl = tbHandler != null ? _tbIhObserverField?.GetValue(tbHandler) : null;
-                bool? ihActive = tbHandler != null && _tbIhIsActiveField?.GetValue(tbHandler) is bool b ? b : null;
-                string stateKey = $"{inGameUi == null}_{tbVm == null}_{tbVm?.Visible}_{stateHandler?.GetType().Name ?? "null"}_{obsCtrl?.GetType().Name ?? "null"}_{blockTbCtrl != null}";
-                LogOnce("cockpit_tb_diag_" + stateKey,
-                    $"[CockpitToolbarDiag] uiNull={inGameUi == null}, tbVmNull={tbVm == null}, visible={tbVm?.Visible}, vmTiles={tbVm?.ToolbarTileViewModels?.Count ?? -1}, stateHandler={stateHandler?.GetType().Name ?? "null"}, ihActive={ihActive}, obs={obsCtrl?.GetType().Name ?? "null"}, blockTbCtrl={blockTbCtrl != null}, ctrlEntity={controlled?.ToString() ?? "null"}");
-            }
-
-            if (blockTbCtrl == null || controlled == null)
+            var activePair = ResolveActiveCockpitPair(players.LocalPlayerController);
+            if (activePair == null)
                 return;
 
-            object? tbModel = _btcModelField?.GetValue(blockTbCtrl);
-            int tilesCount = blockTbCtrl.Tiles?.Count ?? -1;
-            int tbIdx = _btcIndexField?.GetValue(blockTbCtrl) is int idx ? idx : 0;
+            var (cockpitCtrl, inputHandler) = activePair.Value;
+            Entity cockpitEntity = ((Keen.Game2.Client.GameSystems.PlayerControl.IControllable)cockpitCtrl).Entity;
+            if (cockpitEntity == null || cockpitEntity.Scene == null)
+                return;
 
-            if ((tbModel == null || tilesCount == 0) && _btrTryGetToolbarMethod != null)
+            var blockTbCtrl = inputHandler?.TryGet<Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent>();
+            var tbIh = inputHandler?.TryGet<Keen.Game2.Client.GameSystems.PlayerControl.PlayerInput.InputHandlers.ToolbarInputHandlerComponent>();
+            Entity? adapterObserved = blockTbCtrl != null && _btcAdapterField?.GetValue(blockTbCtrl) is object adapterObj
+                ? _btcAdapterObservedProp?.GetValue(adapterObj) as Entity
+                : null;
+            object? ihObserver = tbIh != null ? _tbIhObserverField?.GetValue(tbIh) : null;
+
+            var inGameUi = clientSession.TryGet<Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent>();
+            var tbVm = GetActiveToolbarViewModel(inGameUi);
+            object? vmStateHandler = tbVm != null ? _tbVmStateHandlerField?.GetValue(tbVm) : null;
+            int curVmPage = tbVm != null && _tbVmCurIndexField != null ? (int)_tbVmCurIndexField.GetValue(tbVm)! : -1;
+            int curVmPageTiles = tbVm != null && _tbVmCurrentTilesField?.GetValue(tbVm) is System.Collections.ICollection c ? c.Count : -1;
+            int vmSlotCount = tbVm?.ToolbarTileViewModels?.Count ?? -1;
+
+            int toolbarIndex = blockTbCtrl != null ? ResolveCockpitToolbarIndex(blockTbCtrl, cockpitEntity) : -1;
+            object? tbModel = blockTbCtrl != null ? _btcModelField?.GetValue(blockTbCtrl) : null;
+            int providerRows = blockTbCtrl?.Tiles?.Count ?? -1;
+
+            bool hasInputKindToolbar = cockpitCtrl.ConsumedInputKindsCurrent.Contains(_toolbarInputKindTag);
+            int blockersCount = tbIh != null && _tbIhBlockersField?.GetValue(tbIh) is System.Collections.ICollection bCol ? bCol.Count : -1;
+            bool ihActive = tbIh != null && tbIh.IsToolbarActive;
+            bool wrapperOpen = tbIh?.CurrentToolbar?.IsOpen ?? false;
+
+            string sig = $"{sessionGen}_{cockpitEntity.GetHashCode()}_{inputHandler?.GetHashCode() ?? 0}_{toolbarIndex}_{tbModel != null}_{providerRows}_{curVmPage}_{vmSlotCount}_{ihActive}_{hasInputKindToolbar}_{blockersCount}_{wrapperOpen}_{ReferenceEquals(vmStateHandler, blockTbCtrl)}_{tbVm?.Visible}";
+            LogOnce("cockpit_tb_diag_" + sig,
+                $"[CockpitToolbarDiag] gen={sessionGen}, id={(long)localId}, cockpit={cockpitEntity.GetHashCode()}, ihEntity={inputHandler?.GetHashCode() ?? 0}, adapterObs={adapterObserved?.GetHashCode() ?? 0}, ihObsMatch={ReferenceEquals(ihObserver, cockpitCtrl)}, tbIdx={toolbarIndex}, modelLoaded={tbModel != null}, rows={providerRows}, vmMatch={ReferenceEquals(vmStateHandler, blockTbCtrl)}, vmState={vmStateHandler?.GetType().Name ?? "null"}, page={curVmPage}, pageTiles={curVmPageTiles}, vmSlots={vmSlotCount}, ihActive={ihActive}, hasKind={hasInputKindToolbar}, blockers={blockersCount}, wrapperOpen={wrapperOpen}, vmVisible={tbVm?.Visible}");
+
+            if (inputHandler == null || blockTbCtrl == null || tbIh == null || toolbarIndex < 0)
+                return;
+
+            // Keep _toolbarIndex aligned with the true ToolsToolbar index on the server composition.
+            _btcIndexField?.SetValue(blockTbCtrl, toolbarIndex);
+
+            if (tbModel == null || providerRows == 0)
             {
                 var btr = clientSession.TryGet<Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarReplicationSessionComponent>();
-                if (btr != null && Interlocked.CompareExchange(ref _cockpitToolbarRetryInFlight, 1, 0) == 0)
+                if (btr != null && _btrTryGetToolbarMethod != null)
                 {
-                    _ = System.Threading.Tasks.Task.Run(async () =>
+                    var key = new CockpitToolbarRetryKey(sessionGen, cockpitEntity.GetHashCode(), toolbarIndex);
+                    if (!_cockpitToolbarRetries.TryGetValue(key, out var retry))
                     {
-                        try
+                        retry = new CockpitToolbarRetryState();
+                        _cockpitToolbarRetries[key] = retry;
+                    }
+
+                    long nowMs = Environment.TickCount64;
+                    if (!retry.InFlight &&
+                        retry.Attempts < MaxCockpitToolbarRetries &&
+                        (retry.Attempts == 0 || nowMs - retry.LastAttemptTickMs >= CockpitToolbarRetryCooldownMs))
+                    {
+                        retry.InFlight = true;
+                        retry.Attempts++;
+                        retry.LastAttemptTickMs = nowMs;
+
+                        if (_btrTryGetToolbarMethod.Invoke(btr, new object[] { cockpitEntity, toolbarIndex }) is
+                            Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel> vrTask)
                         {
-                            if (_btrTryGetToolbarMethod.Invoke(btr, new object[] { controlled, tbIdx }) is
-                                Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel> vrTask)
+                            var awaiter = vrTask.GetAwaiter();
+                            awaiter.OnCompleted(() =>
                             {
-                                var model = await AwaitVrageTaskWithResultAsync(vrTask);
-                                if (model != null)
+                                retry.InFlight = false;
+                                Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel? fetchedModel = null;
+                                try
                                 {
-                                    Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-                                    {
-                                        try
-                                        {
-                                            _btcModelField?.SetValue(blockTbCtrl, model);
-                                            if (blockTbCtrl.Tiles.Count == 0 && model.Tiles.Count > 0)
-                                            {
-                                                foreach (var row in model.Tiles)
-                                                    blockTbCtrl.Tiles.Add(row);
-                                            }
-                                            if (tbVm != null)
-                                                _tbVmRefreshMethod?.Invoke(tbVm, null);
-                                            LogOnce("cockpit_tb_repaired_" + controlled.GetHashCode(),
-                                                $"[CockpitToolbarFix] Populated BlockToolbarModel ({model.Tiles.Count} rows) for cockpit.");
-                                        }
-                                        catch (Exception uiEx)
-                                        {
-                                            RecordShieldCatch("ReconcileCockpitToolbar.UIUpdate", uiEx);
-                                        }
-                                    });
+                                    fetchedModel = awaiter.GetResult();
                                 }
-                            }
+                                catch (Exception ex)
+                                {
+                                    RecordShieldCatch("ReconcileCockpitToolbar.TryGetToolbar", ex);
+                                    return;
+                                }
+
+                                bool stillValid =
+                                    sessionGen == CurrentSessionGeneration &&
+                                    !clientSession.IsUnloading &&
+                                    cockpitEntity.Scene != null &&
+                                    inputHandler.Scene != null &&
+                                    ResolveActiveCockpitPair(players.LocalPlayerController) is { } curPair &&
+                                    ReferenceEquals(curPair.CockpitCtrl, cockpitCtrl) &&
+                                    ReferenceEquals(curPair.InputHandler, inputHandler);
+
+                                int detachCalls = 0;
+                                bool applied = TryApplyCockpitToolbarModel(
+                                    blockTbCtrl,
+                                    fetchedModel,
+                                    stillValid,
+                                    () =>
+                                    {
+                                        detachCalls++;
+                                        try { _btrDetachMethod?.Invoke(btr, new object[] { cockpitEntity, toolbarIndex }); } catch { }
+                                    });
+                                if (applied)
+                                {
+                                    EnsureCockpitToolbarUiOnDispatcher(clientSession, players, sessionGen, cockpitCtrl, inputHandler, blockTbCtrl, tbIh);
+                                }
+                            });
                         }
-                        catch (Exception ex)
+                        else
                         {
-                            RecordShieldCatch("ReconcileCockpitToolbar.Retry", ex);
+                            retry.InFlight = false;
                         }
-                        finally
-                        {
-                            Interlocked.Exchange(ref _cockpitToolbarRetryInFlight, 0);
-                        }
-                    });
+                    }
                 }
+            }
+            else if (!ihActive || !wrapperOpen || !ReferenceEquals(vmStateHandler, blockTbCtrl) || curVmPage < 0 || vmSlotCount == 0)
+            {
+                EnsureCockpitToolbarUiOnDispatcher(clientSession, players, sessionGen, cockpitCtrl, inputHandler, blockTbCtrl, tbIh);
             }
         }
         catch (Exception ex)
@@ -4751,22 +4899,82 @@ public static class CoopStabilityPatches
         }
     }
 
-    private static System.Threading.Tasks.Task<T?> AwaitVrageTaskWithResultAsync<T>(Keen.VRage.Library.Threading.Task<T> task) where T : class
+    private static void EnsureCockpitToolbarUiOnDispatcher(
+        Session clientSession,
+        ClientPlayersSessionComponent players,
+        long sessionGen,
+        Keen.Game2.Client.WorldObjects.CubeBlocks.Cockpit.CockpitControllableComponent cockpitCtrl,
+        Entity inputHandler,
+        Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent blockTbCtrl,
+        Keen.Game2.Client.GameSystems.PlayerControl.PlayerInput.InputHandlers.ToolbarInputHandlerComponent tbIh)
     {
-        var tcs = new System.Threading.Tasks.TaskCompletionSource<T?>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
-        var awaiter = task.GetAwaiter();
-        if (awaiter.IsCompleted)
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
         {
-            try { tcs.SetResult(awaiter.GetResult()); }
-            catch (Exception ex) { tcs.SetException(ex); }
-            return tcs.Task;
-        }
-        awaiter.OnCompleted(() =>
-        {
-            try { tcs.SetResult(awaiter.GetResult()); }
-            catch (Exception ex) { tcs.SetException(ex); }
+            try
+            {
+                if (sessionGen != CurrentSessionGeneration || clientSession.IsUnloading || inputHandler.Scene == null)
+                    return;
+
+                var curPair = ResolveActiveCockpitPair(players.LocalPlayerController);
+                if (curPair == null || !ReferenceEquals(curPair.Value.CockpitCtrl, cockpitCtrl) || !ReferenceEquals(curPair.Value.InputHandler, inputHandler))
+                    return;
+
+                bool hasInputKind = cockpitCtrl.ConsumedInputKindsCurrent.Contains(_toolbarInputKindTag);
+                int blockers = _tbIhBlockersField?.GetValue(tbIh) is System.Collections.ICollection col ? col.Count : 0;
+
+                if (!tbIh.IsToolbarActive && hasInputKind && blockers == 0)
+                {
+                    _tbIhSetActiveMethod?.Invoke(tbIh, new object[] { true });
+                }
+                else if (tbIh.IsToolbarActive && !(tbIh.CurrentToolbar?.IsOpen ?? false))
+                {
+                    _tbIhActivateMethod?.Invoke(tbIh, null);
+                }
+
+                var inGameUi = clientSession.TryGet<Keen.Game2.Client.UI.InGame.SessionInGameUISessionComponent>();
+                var tbVm = GetActiveToolbarViewModel(inGameUi);
+                if (tbVm != null)
+                {
+                    EnsureToolbarScreenSelectedPage(tbVm, blockTbCtrl);
+                }
+            }
+            catch (Exception ex)
+            {
+                RecordShieldCatch("ReconcileCockpitToolbar.UIUpdate", ex);
+            }
         });
-        return tcs.Task;
+    }
+
+    internal static bool TryApplyCockpitToolbarModel(
+        Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent blockTbCtrl,
+        Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel? fetchedModel,
+        bool stillValid,
+        Action detachExtraRef)
+    {
+        EnsureCockpitToolbarReflectionInitialized();
+        if (fetchedModel == null)
+            return false;
+
+        if (!stillValid || blockTbCtrl == null)
+        {
+            detachExtraRef();
+            return false;
+        }
+
+        // If native OnAddedToScene already populated _toolbarModel while we waited, detach our extra refcount.
+        if (_btcModelField?.GetValue(blockTbCtrl) != null)
+        {
+            detachExtraRef();
+            return false;
+        }
+
+        _btcModelField?.SetValue(blockTbCtrl, fetchedModel);
+        if (blockTbCtrl.Tiles.Count == 0 && fetchedModel.Tiles.Count > 0)
+        {
+            foreach (var row in fetchedModel.Tiles)
+                blockTbCtrl.Tiles.Add(row);
+        }
+        return true;
     }
 
     private static void DetourFilterAndSendCommandBuffer(object self, object localCommandBuffer)

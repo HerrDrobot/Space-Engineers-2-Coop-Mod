@@ -393,6 +393,105 @@ static class Program
             Console.WriteLine("ToolsRenderAdapterComponent.OnToolCreated shadow-caster guard: OK");
         }
 
+        // Cockpit-Hotbar behavioral tests (1-6)
+        {
+            // 1. Controller resolution via PlayerControllerComponent.ControlledEntities (separate InputHandler entity)
+            var pcc = (Keen.Game2.Client.GameSystems.PlayerControl.PlayerControllerComponent)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.GameSystems.PlayerControl.PlayerControllerComponent));
+            typeof(Keen.Game2.Client.GameSystems.PlayerControl.PlayerControllerComponent)
+                .GetField("<ControlledEntities>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .SetValue(pcc, new List<(Keen.Game2.Client.GameSystems.PlayerControl.IControllable, Entity?)>());
+
+            var charCtrl = (Keen.Game2.Client.GameSystems.PlayerControl.IControllable)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.WorldObjects.Character.CharacterControllableComponent));
+            var charIh = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+            var cockpitCtrl = (Keen.Game2.Client.WorldObjects.CubeBlocks.Cockpit.CockpitControllableComponent)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Cockpit.CockpitControllableComponent));
+            var cockpitIh = (Entity)RuntimeHelpers.GetUninitializedObject(typeof(Entity));
+
+            pcc.ControlledEntities.Add((charCtrl, charIh));
+            pcc.ControlledEntities.Add((cockpitCtrl, cockpitIh));
+
+            var resolved = CoopStabilityPatches.ResolveActiveCockpitPair(pcc);
+            if (resolved == null || !ReferenceEquals(resolved.Value.CockpitCtrl, cockpitCtrl) || !ReferenceEquals(resolved.Value.InputHandler, cockpitIh))
+                return 29;
+
+            // 2. Empty provider -> TryApplyCockpitToolbarModel + EnsureToolbarScreenSelectedPage (page 0, non-triggering)
+            var btc = (Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent));
+            typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
+                .GetProperty("Tiles", BindingFlags.Public | BindingFlags.Instance)!
+                .SetValue(btc, new System.Collections.ObjectModel.ObservableCollection<System.Collections.ObjectModel.ObservableCollection<Keen.Game2.Simulation.GameSystems.Toolbars.ToolbarTile?>>());
+
+            var model = (Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel));
+            var row0 = new System.Collections.ObjectModel.ObservableCollection<Keen.Game2.Simulation.GameSystems.Toolbars.ToolbarTile?> { new Keen.Game2.Simulation.GameSystems.Toolbars.EmptyToolbarTile() };
+            var row1 = new System.Collections.ObjectModel.ObservableCollection<Keen.Game2.Simulation.GameSystems.Toolbars.ToolbarTile?> { new Keen.Game2.Simulation.GameSystems.Toolbars.EmptyToolbarTile() };
+            typeof(Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel)
+                .GetProperty("Tiles", BindingFlags.Public | BindingFlags.Instance)!
+                .SetValue(model, new System.Collections.ObjectModel.ObservableCollection<System.Collections.ObjectModel.ObservableCollection<Keen.Game2.Simulation.GameSystems.Toolbars.ToolbarTile?>> { row0, row1 });
+
+            int detachCount = 0;
+            if (!CoopStabilityPatches.TryApplyCockpitToolbarModel(btc, model, stillValid: true, () => detachCount++))
+                return 30;
+            if (btc.Tiles.Count != 2 || detachCount != 0)
+                return 31;
+
+            var tbVm = (Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel));
+            var tbVmType = typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel);
+            tbVmType.GetField("_toolbarStateHandler", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, btc);
+            tbVmType.GetField("_toolbars", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, btc.Tiles);
+            tbVmType.GetField("_curToolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, -1);
+            tbVmType.GetField("_currentToolbarTiles", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, new System.Collections.ObjectModel.ObservableCollection<Keen.Game2.Simulation.GameSystems.Toolbars.ToolbarTile?>());
+            tbVmType.GetField("_toolbarTileViewModels", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, new Avalonia.Collections.AvaloniaList<Keen.Game2.Client.UI.HUD.Toolbar.ToolbarTiles.ToolbarTileViewModel>());
+            tbVmType.GetField("<ToolbarSelections>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, new Avalonia.Collections.AvaloniaList<Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel.ToolbarPanelSelectionModel>());
+            tbVmType.GetField("<Selection>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, new Avalonia.Controls.Selection.SelectionModel<Keen.Game2.Client.UI.HUD.Toolbar.ToolbarTiles.ToolbarTileViewModel>());
+
+            // Note: RefreshToolbar inside SelectToolbar requires _session/_factory for TileVM creation; verify page index & _currentToolbarTiles binding safely
+            try { CoopStabilityPatches.EnsureToolbarScreenSelectedPage(tbVm, btc); } catch (TargetInvocationException) { }
+            int curPage = (int)tbVmType.GetField("_curToolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(tbVm)!;
+            var curTiles = tbVmType.GetField("_currentToolbarTiles", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(tbVm);
+            if (curPage != 0 || !ReferenceEquals(curTiles, row0))
+                return 32;
+
+            // 3. Preserves already valid page (e.g. page 1) when ToolbarTileViewModels is populated
+            tbVmType.GetField("_curToolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, 1);
+            tbVmType.GetField("_currentToolbarTiles", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, row1);
+            var dummyTileVm = (Keen.Game2.Client.UI.HUD.Toolbar.ToolbarTiles.ToolbarTileViewModel)RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarTiles.ToolbarTileViewModel));
+            tbVm.ToolbarTileViewModels.Add(dummyTileVm);
+            if (CoopStabilityPatches.EnsureToolbarScreenSelectedPage(tbVm, btc))
+                return 33;
+            if ((int)tbVmType.GetField("_curToolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(tbVm)! != 1)
+                return 34;
+
+            // 4. Stale response after exit/switch/rejoin is discarded and refcount detached
+            var btcStale = (Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent));
+            typeof(Keen.Game2.Client.WorldObjects.CubeBlocks.Toolbar.BlockToolbarControllerComponent)
+                .GetProperty("Tiles", BindingFlags.Public | BindingFlags.Instance)!
+                .SetValue(btcStale, new System.Collections.ObjectModel.ObservableCollection<System.Collections.ObjectModel.ObservableCollection<Keen.Game2.Simulation.GameSystems.Toolbars.ToolbarTile?>>());
+            if (CoopStabilityPatches.TryApplyCockpitToolbarModel(btcStale, model, stillValid: false, () => detachCount++))
+                return 35;
+            if (btcStale.Tiles.Count != 0 || detachCount != 1)
+                return 36;
+
+            // 5. Duplicate model when native OnAddedToScene already populated _toolbarModel detaches extra ref
+            if (CoopStabilityPatches.TryApplyCockpitToolbarModel(btc, model, stillValid: true, () => detachCount++))
+                return 37;
+            if (detachCount != 2)
+                return 38;
+
+            // 6. Character VM stateHandler is not mistaken for Cockpit BlockToolbarControllerComponent
+            var charTbState = (Keen.Game2.Client.UI.HUD.Toolbar.ToolbarState.PlayerToolbarStateSessionComponent)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarState.PlayerToolbarStateSessionComponent));
+            tbVmType.GetField("_toolbarStateHandler", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, charTbState);
+            if (CoopStabilityPatches.EnsureToolbarScreenSelectedPage(tbVm, btc))
+                return 39;
+
+            Console.WriteLine("Cockpit-Hotbar behavioral tests (1-6): OK");
+        }
+
         Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
         return 0;
     }

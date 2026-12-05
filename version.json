@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.16",
-    "tag":  "v2.3.16",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.16.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.16/SE2-Coop4P-Freunde-v2.3.16.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.16",
-    "zipSha256":  "4E101330918324AC327FB8CE60C52B4A6927CF2ABED20684473BC74E3C099559",
-    "dllSha256":  "ACDEB8D506FC5F24BB24EEB5566CDE780337C6C2098CBA16EA91D0BCB67C949C",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.16 (Read ToolbarHostScreenViewModel.Toolbar + unconditional CockpitToolbarDiag)",
-    "publishedAt":  "2026-12-04T23:55:28Z"
+    "version":  "2.3.17",
+    "tag":  "v2.3.17",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.17.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.17/SE2-Coop4P-Freunde-v2.3.17.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.17",
+    "zipSha256":  "522A58EA729F2F33815CD12FBE4DB2BBCF0B0C4F1A62C70B853ECE1F68693D0C",
+    "dllSha256":  "A77A98CE4F609CDF94C52B037E4984A639F3899AF2BFE00253EC0EE258072322",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.17 (Cockpit hotbar InputHandler resolution, page selection \u0026 refcount lifecycle)",
+    "publishedAt":  "2026-12-05T00:13:07Z"
 }
