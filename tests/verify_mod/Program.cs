@@ -619,7 +619,12 @@ static class Program
             var delDataType = onDel.GetParameters()[1].ParameterType;
             onDel.Invoke(baInst, new object?[] { null, Activator.CreateInstance(delDataType) });
 
-            Console.WriteLine("DetailModelSetToolbarAction.ToString() & BuildingAnalytics.OnDeleteBlock guards: OK");
+            var traType = typeof(Keen.Game2.Client.WorldObjects.Character.ToolsRenderAdapterComponent);
+            var traInst = RuntimeHelpers.GetUninitializedObject(traType);
+            var tryDespawn = traType.GetMethod("TryDespawnFirstPersonToolShadowCaster", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+            tryDespawn.Invoke(traInst, new object?[] { null });
+
+            Console.WriteLine("DetailModelSetToolbarAction.ToString(), BuildingAnalytics.OnDeleteBlock & TryDespawnShadowCaster guards: OK");
         }
 
         Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
