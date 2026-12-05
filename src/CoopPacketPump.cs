@@ -24,7 +24,7 @@ internal readonly record struct PacketPumpOptions(
     int MaxQueuedPackets = 64,
     int MaxQueuedBytes = 4 * 1024 * 1024)
 {
-    public static PacketPumpOptions Default => new(16.0, 64, 4 * 1024 * 1024);
+    public static PacketPumpOptions Default => new(40.0, 128, 4 * 1024 * 1024);
 }
 
 internal readonly record struct PacketPumpRunReport(

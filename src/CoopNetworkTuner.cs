@@ -41,7 +41,8 @@ internal sealed class CoopNetworkTuner
 			}
 			bool flag = SetInt32Config(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_TimeoutInitial, value);
 			bool flag2 = SetInt32Config(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_TimeoutConnected, value);
-			bool flag3 = SetInt32Config(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendBufferSize, value2);
+			int sendBufBytes = Math.Min(value2, 2 * 1024 * 1024);
+			bool flag3 = SetInt32Config(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendBufferSize, sendBufBytes);
 			bool value3 = SetInt32Config(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_RecvMaxMessageSize, value2);
 			bool value4 = SetInt32Config(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMin, num);
 			bool value5 = SetInt32Config(ESteamNetworkingConfigValue.k_ESteamNetworkingConfig_SendRateMax, num2);

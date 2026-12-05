@@ -6056,6 +6056,7 @@ public static class CoopStabilityPatches
         return arr;
     }
 
+    private static long _lastPumpBudgetLogTick;
     private static readonly ConditionalWeakTable<object, CoopPacketPump> _packetPumps = new();
     private static readonly object _activePacketPumpsLock = new();
     private static readonly List<WeakReference<CoopPacketPump>> _activePacketPumps = new();
@@ -6209,6 +6210,15 @@ public static class CoopStabilityPatches
             if (hasReport)
             {
                 CoopPerfDiagnostics.RecordPacketPumpRun(in report);
+                if (report.StoppedByBudget)
+                {
+                    long now = Environment.TickCount64;
+                    long prev = Interlocked.Read(ref _lastPumpBudgetLogTick);
+                    if (now - prev >= 5000 && Interlocked.CompareExchange(ref _lastPumpBudgetLogTick, now, prev) == prev)
+                    {
+                        _log($"[NetPerf] ProcessFromRemote hit pump budget ({report.TotalMs:F1}ms, pkts={report.PacketsProcessed}, bytes={report.BytesProcessed}, queued={report.QueuedPacketsRemaining}).");
+                    }
+                }
             }
         }
     }
