@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.17",
-    "tag":  "v2.3.17",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.17.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.17/SE2-Coop4P-Freunde-v2.3.17.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.17",
-    "zipSha256":  "522A58EA729F2F33815CD12FBE4DB2BBCF0B0C4F1A62C70B853ECE1F68693D0C",
-    "dllSha256":  "A77A98CE4F609CDF94C52B037E4984A639F3899AF2BFE00253EC0EE258072322",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.17 (Cockpit hotbar InputHandler resolution, page selection \u0026 refcount lifecycle)",
-    "publishedAt":  "2026-12-05T00:13:07Z"
+    "version":  "2.3.18",
+    "tag":  "v2.3.18",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.18.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.18/SE2-Coop4P-Freunde-v2.3.18.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.18",
+    "zipSha256":  "E9496A2017785020DC233DC20ADC441F6EFE2519DF22E1D262D75C7600AA8FDA",
+    "dllSha256":  "6E99144E8CE3ACA6ABCAAE5F57F4D8BB929F98E082FC9C80654BB71C5A552A93",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.18 (Fix VRage sync Task completion, HashSet blockers cast, UI lease reopen without duplicate events, and idempotent empty-Tiles model binding)",
+    "publishedAt":  "2026-12-05T00:24:47Z"
 }

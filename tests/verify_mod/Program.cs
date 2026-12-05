@@ -448,7 +448,7 @@ static class Program
             tbVmType.GetField("<ToolbarSelections>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, new Avalonia.Collections.AvaloniaList<Keen.Game2.Client.UI.HUD.Toolbar.ToolbarScreenViewModel.ToolbarPanelSelectionModel>());
             tbVmType.GetField("<Selection>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(tbVm, new Avalonia.Controls.Selection.SelectionModel<Keen.Game2.Client.UI.HUD.Toolbar.ToolbarTiles.ToolbarTileViewModel>());
 
-            // Note: RefreshToolbar inside SelectToolbar requires _session/_factory for TileVM creation; verify page index & _currentToolbarTiles binding safely
+            // [Isolated data-binding test: RefreshToolbar inside SelectToolbar requires Scene/ViewModelFactory]
             try { CoopStabilityPatches.EnsureToolbarScreenSelectedPage(tbVm, btc); } catch (TargetInvocationException) { }
             int curPage = (int)tbVmType.GetField("_curToolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(tbVm)!;
             var curTiles = tbVmType.GetField("_currentToolbarTiles", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(tbVm);
@@ -476,11 +476,19 @@ static class Program
             if (btcStale.Tiles.Count != 0 || detachCount != 1)
                 return 36;
 
-            // 5. Duplicate model when native OnAddedToScene already populated _toolbarModel detaches extra ref
-            if (CoopStabilityPatches.TryApplyCockpitToolbarModel(btc, model, stillValid: true, () => detachCount++))
+            // 5. Existing _toolbarModel with empty controller.Tiles connects rows idempotently & detaches extra fetchedModel ref
+            btc.Tiles.Clear();
+            if (!CoopStabilityPatches.TryApplyCockpitToolbarModel(btc, model, stillValid: true, () => detachCount++))
                 return 37;
-            if (detachCount != 2)
+            if (btc.Tiles.Count != 2 || detachCount != 2)
                 return 38;
+            // Calling again when Tiles is already populated must not duplicate rows or skip detach
+            var model2 = (Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel)
+                RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel));
+            if (CoopStabilityPatches.TryApplyCockpitToolbarModel(btc, model2, stillValid: true, () => detachCount++))
+                return 40;
+            if (btc.Tiles.Count != 2 || detachCount != 3)
+                return 41;
 
             // 6. Character VM stateHandler is not mistaken for Cockpit BlockToolbarControllerComponent
             var charTbState = (Keen.Game2.Client.UI.HUD.Toolbar.ToolbarState.PlayerToolbarStateSessionComponent)
@@ -489,7 +497,108 @@ static class Program
             if (CoopStabilityPatches.EnsureToolbarScreenSelectedPage(tbVm, btc))
                 return 39;
 
-            Console.WriteLine("Cockpit-Hotbar behavioral tests (1-6): OK");
+            // 7. P1: Ready/completed VRage Task<T> (including null) & async completion/fault via AttachVrageTaskContinuation
+            {
+                int syncCalls = 0;
+                Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel? syncRes = null;
+                var syncTask = new Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel>(model);
+                CoopStabilityPatches.AttachVrageTaskContinuation(syncTask, (r, e) => { syncCalls++; syncRes = r; });
+                if (syncCalls != 1 || !ReferenceEquals(syncRes, model))
+                    return 42;
+
+                int nullCalls = 0;
+                Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel? nullRes = model;
+                var nullTask = new Keen.VRage.Library.Threading.Task<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel>((Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel?)null!);
+                CoopStabilityPatches.AttachVrageTaskContinuation(nullTask, (r, e) => { nullCalls++; nullRes = r; });
+                if (nullCalls != 1 || nullRes != null)
+                    return 43;
+
+                var tcsOk = Keen.VRage.Library.Threading.TaskCompletionSource<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel>.Create("testOk");
+                int asyncCalls = 0;
+                Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel? asyncRes = null;
+                CoopStabilityPatches.AttachVrageTaskContinuation(tcsOk.Task, (r, e) => { asyncCalls++; asyncRes = r; });
+                if (asyncCalls != 0)
+                    return 44;
+                tcsOk.SetResult(model);
+                if (asyncCalls != 1 || !ReferenceEquals(asyncRes, model))
+                    return 45;
+
+                var tcsErr = Keen.VRage.Library.Threading.TaskCompletionSource<Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarModel>.Create("testErr");
+                int errCalls = 0;
+                Exception? gotErr = null;
+                CoopStabilityPatches.AttachVrageTaskContinuation(tcsErr.Task, (r, e) => { errCalls++; gotErr = e; });
+                tcsErr.SetException(new InvalidOperationException("simulated"));
+                if (errCalls != 1 || gotErr == null)
+                    return 46;
+            }
+
+            // 8. P1: Real HashSet<object> _blockers count & guard (0, 1, 2, unreadable)
+            {
+                var tbIhType = typeof(Keen.Game2.Client.GameSystems.PlayerControl.PlayerInput.InputHandlers.ToolbarInputHandlerComponent);
+                var tbIh = (Keen.Game2.Client.GameSystems.PlayerControl.PlayerInput.InputHandlers.ToolbarInputHandlerComponent)
+                    RuntimeHelpers.GetUninitializedObject(tbIhType);
+                var blockersField = tbIhType.GetField("_blockers", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+                if (CoopStabilityPatches.TryReadBlockersCount(tbIh, out int cNull) || cNull != -1)
+                    return 47;
+
+                var hs = new HashSet<object>();
+                blockersField.SetValue(tbIh, hs);
+                if (!CoopStabilityPatches.TryReadBlockersCount(tbIh, out int c0) || c0 != 0)
+                    return 48;
+
+                hs.Add("blocker1");
+                if (!CoopStabilityPatches.TryReadBlockersCount(tbIh, out int c1) || c1 != 1)
+                    return 49;
+
+                hs.Add("blocker2");
+                if (!CoopStabilityPatches.TryReadBlockersCount(tbIh, out int c2) || c2 != 2)
+                    return 50;
+
+                // 9. P1: ReconcileCockpitUiState respects blockers/inputkind & reopens wrapper when IsToolbarActive=true, Wrapper.IsOpen=true, VM=null or foreign
+                var wrapper = (Keen.Game2.Client.UI.HUD.Toolbar.ToolbarWrapper)
+                    RuntimeHelpers.GetUninitializedObject(typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarWrapper));
+                typeof(Keen.Game2.Client.UI.HUD.Toolbar.ToolbarWrapper)
+                    .GetField("_isOpen", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .SetValue(wrapper, true);
+                tbIhType.GetField("_toolbars", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .SetValue(tbIh, new List<Keen.Game2.Client.UI.HUD.Toolbar.ToolbarWrapper> { wrapper });
+                tbIhType.GetField("_currentToolbarIndex", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .SetValue(tbIh, 0);
+                tbIhType.GetField("_isToolbarActive", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .SetValue(tbIh, true);
+
+                int actCount = 0, openCount = 0, pageCount = 0;
+                // Blocked by blocker -> must NOT activate or open
+                if (CoopStabilityPatches.ReconcileCockpitUiState(tbIh, btc, () => null, hasInputKind: true, blockersCount: 1,
+                        () => actCount++, () => openCount++, (v, b) => { pageCount++; return true; }))
+                    return 51;
+                if (actCount != 0 || openCount != 0)
+                    return 52;
+
+                // Missing InputKind -> must NOT activate or open
+                if (CoopStabilityPatches.ReconcileCockpitUiState(tbIh, btc, () => null, hasInputKind: false, blockersCount: 0,
+                        () => actCount++, () => openCount++, (v, b) => { pageCount++; return true; }))
+                    return 53;
+                if (actCount != 0 || openCount != 0)
+                    return 54;
+
+                // IsToolbarActive=true, Wrapper.IsOpen=true, activeVm=null -> must call openWrapperAction (NOT activateHandlerAction)
+                if (!CoopStabilityPatches.ReconcileCockpitUiState(tbIh, btc, () => null, hasInputKind: true, blockersCount: 0,
+                        () => actCount++, () => openCount++, (v, b) => { pageCount++; return true; }))
+                    return 55;
+                if (actCount != 0 || openCount != 1)
+                    return 56;
+
+                // IsToolbarActive=true, Wrapper.IsOpen=true, activeVm=CharacterVM (foreign StateHandler) -> must call openWrapperAction (NOT activateHandlerAction)
+                if (!CoopStabilityPatches.ReconcileCockpitUiState(tbIh, btc, () => tbVm, hasInputKind: true, blockersCount: 0,
+                        () => actCount++, () => openCount++, (v, b) => CoopStabilityPatches.EnsureToolbarScreenSelectedPage(v, b)))
+                    return 57;
+                if (actCount != 0 || openCount != 2)
+                    return 58;
+            }
+
+            Console.WriteLine("Cockpit-Hotbar behavioral & regression tests (1-9): OK");
         }
 
         Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
