@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.21",
-    "tag":  "v2.3.21",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.21.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.21/SE2-Coop4P-Freunde-v2.3.21.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.21",
-    "zipSha256":  "AE775207BCF42F6A5B1E51C43086FFCF890EF95461A2EFB261E3DAEFF5966D2A",
-    "dllSha256":  "152BB4BB66C229C349FC2CFDD353B80408BB5432AC449F99FE6B26E80D0B4D66",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.21 (Eliminate per-frame ObjectGraphHasBadEntity reflection/GC lag during welding, grinding \u0026 mining)",
-    "publishedAt":  "2026-12-05T02:12:13Z"
+    "version":  "2.3.22",
+    "tag":  "v2.3.22",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.22.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.22/SE2-Coop4P-Freunde-v2.3.22.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.22",
+    "zipSha256":  "6CB5AF24DEDAD7F9A91145C44B473C50FB0FA19771A0D88F8ACCF11BC5E61883",
+    "dllSha256":  "B26117CB3A12BE5BE090B6F1035E9CFD6B408D098F8A8058B280485CC1F638D7",
+    "releaseNotes":  "Fix first-person tool shadow-caster crashes on cockpit exit and camera toggle",
+    "publishedAt":  "2026-12-05T20:43:06Z"
 }

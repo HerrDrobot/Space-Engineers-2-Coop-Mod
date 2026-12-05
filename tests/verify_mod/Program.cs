@@ -624,6 +624,21 @@ static class Program
             var tryDespawn = traType.GetMethod("TryDespawnFirstPersonToolShadowCaster", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
             tryDespawn.Invoke(traInst, new object?[] { null });
 
+            var traRefField = traType.GetField("_firstPersonToolShadowCaster", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var weakRef = new Keen.VRage.Core.Game.Utils.WeakEntityReference();
+            var weakRefEntityField = typeof(Keen.VRage.Core.Game.Utils.WeakEntityReference)
+                .GetFields(BindingFlags.NonPublic | BindingFlags.Instance)
+                .First(f => f.FieldType == typeof(Keen.VRage.DCS.Components.Entity));
+            weakRefEntityField.SetValue(weakRef, RuntimeHelpers.GetUninitializedObject(typeof(Keen.VRage.DCS.Components.Entity)));
+            traRefField.SetValue(traInst, weakRef);
+            tryDespawn.Invoke(traInst, new object?[] { null });
+            if (traRefField.GetValue(traInst) == null)
+                throw new Exception("TryDespawnFirstPersonToolShadowCaster nulled _firstPersonToolShadowCaster instead of preserving WeakEntityReference");
+
+            var setEnabled = traType.GetMethod("SetFirstPersonToolShadowCasterEnabled", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+            setEnabled.Invoke(traInst, new object?[] { true });
+            setEnabled.Invoke(traInst, new object?[] { false });
+
             Console.WriteLine("DetailModelSetToolbarAction.ToString(), BuildingAnalytics.OnDeleteBlock & TryDespawnShadowCaster guards: OK");
         }
 

@@ -275,6 +275,9 @@ public static class CoopStabilityPatches
     private static MethodInfo? _traTrySpawnShadowMethod;
     private static MethodInfo? _traTryDespawnShadowMethod;
     private static FieldInfo? _traHierarchyField;
+    private static FieldInfo? _traDefinitionField;
+    private static FieldInfo? _traToolsComponentField;
+    private static PropertyInfo? _toolsComponentLocalToolProp;
     private static MethodInfo? _hierarchyRemoveChildMethod;
     private static MethodInfo? _dEntityTryRemoveTmtMethod;
     private static Type? _modelRenderBaseType;
@@ -2211,6 +2214,9 @@ public static class CoopStabilityPatches
                     _traTrySpawnShadowMethod = traType.GetMethod("TrySpawnFirstPersonToolShadowCaster", BindingFlags.NonPublic | BindingFlags.Instance);
                     _traTryDespawnShadowMethod = traType.GetMethod("TryDespawnFirstPersonToolShadowCaster", BindingFlags.NonPublic | BindingFlags.Instance);
                     _traHierarchyField = traType.GetField("_hierarchyComponent", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _traDefinitionField = traType.GetField("_definition", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _traToolsComponentField = traType.GetField("_toolsComponent", BindingFlags.NonPublic | BindingFlags.Instance);
+                    _toolsComponentLocalToolProp = _traToolsComponentField?.FieldType.GetProperty("LocalTool", BindingFlags.Public | BindingFlags.Instance);
                     _hierarchyRemoveChildMethod = _traHierarchyField?.FieldType.GetMethod("RemoveChild", BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(Entity) }, null);
                     Type? tmtType = typeof(Keen.Game2.Client.WorldObjects.Character.ToolsRenderAdapterComponent).GetNestedType("TransformMimicTarget", BindingFlags.Public | BindingFlags.NonPublic);
                     if (tmtType != null)
@@ -2240,6 +2246,16 @@ public static class CoopStabilityPatches
                             ?.MakeGenericMethod(_modelRenderBaseType);
                         _mrbSetHighlightOccluderMethod = _modelRenderBaseType.GetMethod("SetHighlightOccluder", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                         _mrbSetCharPerspectiveMethod = _modelRenderBaseType.GetMethod("SetCharacterPerspective", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    }
+
+                    MethodInfo? setEnabledMethod = traType.GetMethod("SetFirstPersonToolShadowCasterEnabled", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    MethodInfo? setEnabledRepl = typeof(CoopStabilityPatches).GetMethod(
+                        nameof(DetourToolsRenderSetFirstPersonShadowCasterEnabled),
+                        BindingFlags.NonPublic | BindingFlags.Static);
+                    if (setEnabledMethod != null && setEnabledRepl != null &&
+                        CoopDetour.PatchMethod(setEnabledMethod, setEnabledRepl, "ToolsRenderAdapterComponent.SetFirstPersonToolShadowCasterEnabled", _log))
+                    {
+                        RuntimePatchesApplied++;
                     }
 
                     if (CoopDetour.PatchMethod(onToolCreatedMethod, onToolCreatedRepl, "ToolsRenderAdapterComponent.OnToolCreated", _log))
@@ -2499,7 +2515,7 @@ public static class CoopStabilityPatches
                 _hierarchyRemoveChildMethod?.Invoke(hierarchy, new object[] { entity });
             }
 
-            _traShadowCasterRefField.SetValue(self, default(Keen.VRage.Core.Game.Utils.WeakEntityReference));
+            casterRef.Entity = null;
         }
         catch (Exception ex)
         {
@@ -2534,27 +2550,77 @@ public static class CoopStabilityPatches
 
             if (_traShadowCasterEnabledField?.GetValue(self) is true)
             {
-                if (_traShadowCasterRefField?.GetValue(self) is Keen.VRage.Core.Game.Utils.WeakEntityReference existingRef)
-                {
-                    Entity? existingEntity = existingRef.Entity;
-                    if (existingEntity != null)
-                    {
-                        RecordShieldCatch("ToolsRenderAdapterComponent.OnToolCreated (despawned stale shadow caster)", null);
-                        try
-                        {
-                            _traTryDespawnShadowMethod?.Invoke(self, new object[] { existingEntity });
-                        }
-                        catch { }
-                        _traShadowCasterRefField.SetValue(self, default(Keen.VRage.Core.Game.Utils.WeakEntityReference));
-                    }
-                }
-
-                _traTrySpawnShadowMethod?.Invoke(self, new object[] { actualTool });
+                TrySafeSpawnFirstPersonShadowCaster(self, actualTool, "ToolsRenderAdapterComponent.OnToolCreated");
             }
         }
         catch (Exception ex)
         {
             RecordShieldCatch("ToolsRenderAdapterComponent.OnToolCreated", ex);
+        }
+    }
+
+    private static void DetourToolsRenderSetFirstPersonShadowCasterEnabled(object self, bool enabled)
+    {
+        if (self == null)
+            return;
+
+        try
+        {
+            if (_traShadowCasterEnabledField?.GetValue(self) is bool current && current == enabled)
+                return;
+
+            _traShadowCasterEnabledField?.SetValue(self, enabled);
+            object? toolsComp = _traToolsComponentField?.GetValue(self);
+            Entity? localTool = toolsComp != null ? _toolsComponentLocalToolProp?.GetValue(toolsComp) as Entity : null;
+
+            if (enabled)
+            {
+                if (localTool != null)
+                    TrySafeSpawnFirstPersonShadowCaster(self, localTool, "ToolsRenderAdapterComponent.SetFirstPersonToolShadowCasterEnabled");
+            }
+            else
+            {
+                DetourToolsRenderTryDespawnShadowCaster(self, localTool);
+            }
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch("ToolsRenderAdapterComponent.SetFirstPersonToolShadowCasterEnabled", ex);
+        }
+    }
+
+    private static void TrySafeSpawnFirstPersonShadowCaster(object self, Entity actualTool, string context)
+    {
+        try
+        {
+            if (_traShadowCasterRefField != null)
+            {
+                if (_traShadowCasterRefField.GetValue(self) is Keen.VRage.Core.Game.Utils.WeakEntityReference existingRef)
+                {
+                    Entity? existingEntity = existingRef.Entity;
+                    if (existingEntity != null)
+                    {
+                        RecordShieldCatch(context + " (despawned stale shadow caster)", null);
+                        DetourToolsRenderTryDespawnShadowCaster(self, existingEntity);
+                    }
+                }
+                else
+                {
+                    _traShadowCasterRefField.SetValue(self, new Keen.VRage.Core.Game.Utils.WeakEntityReference());
+                }
+            }
+
+            if (_traDefinitionField?.GetValue(self) == null || _traHierarchyField?.GetValue(self) == null)
+            {
+                RecordShieldCatch(context + " (missing _definition or _hierarchyComponent)", null);
+                return;
+            }
+
+            _traTrySpawnShadowMethod?.Invoke(self, new object[] { actualTool });
+        }
+        catch (Exception ex)
+        {
+            RecordShieldCatch(context, ex);
         }
     }
 
