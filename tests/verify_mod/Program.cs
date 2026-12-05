@@ -601,6 +601,27 @@ static class Program
             Console.WriteLine("Cockpit-Hotbar behavioral & regression tests (1-9): OK");
         }
 
+        // Regression tests for DetailModelSetToolbarAction.ToString(), TryGetDetailModelType(null) & BuildingAnalytics.OnDeleteBlock
+        {
+            if (Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarServerComponent.TryGetDetailModelType(null!) != null)
+                return 59;
+
+            var dmSetType = typeof(Keen.Game2.Simulation.GameSystems.Toolbars.Actions.DetailModelToolbarActionBase).Assembly
+                .GetType("Keen.Game2.Simulation.GameSystems.Toolbars.Actions.DetailModelSetToolbarAction")!;
+            var dmSetInst = RuntimeHelpers.GetUninitializedObject(dmSetType);
+            string? str = dmSetInst.ToString();
+            if (str == null || !str.Contains("pending"))
+                return 60;
+
+            var baType = typeof(Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents.BuildingAnalyticsSessionComponent);
+            var baInst = RuntimeHelpers.GetUninitializedObject(baType);
+            var onDel = baType.GetMethod("OnDeleteBlock", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var delDataType = onDel.GetParameters()[1].ParameterType;
+            onDel.Invoke(baInst, new object?[] { null, Activator.CreateInstance(delDataType) });
+
+            Console.WriteLine("DetailModelSetToolbarAction.ToString() & BuildingAnalytics.OnDeleteBlock guards: OK");
+        }
+
         Console.WriteLine($"ALL CHECKS PASSED! ShieldCatches={CoopStabilityPatches.CrashShieldCaughtCount}");
         return 0;
     }

@@ -111,6 +111,8 @@ public static class CoopStabilityPatches
     private static bool _attachControlPanelPatchInstalled;
     private static bool _planetDiscoverableRawMaterialsPatchInstalled;
     private static bool _toolsRenderShadowPatchInstalled;
+    private static bool _detailModelToolbarPatchesInstalled;
+    private static bool _buildingAnalyticsOnDeletePatchInstalled;
     private static bool _typeRegistryPatched;
     private static bool _internNamePatched;
     private static long _sessionGeneration = 1;
@@ -276,6 +278,12 @@ public static class CoopStabilityPatches
     private static MethodInfo? _entityTryGetMethod;
     private static MethodInfo? _mrbSetHighlightOccluderMethod;
     private static MethodInfo? _mrbSetCharPerspectiveMethod;
+
+    // DetailModelToolbarActionBase / BlockToolbarServerComponent.TryGetDetailModelType null-guard
+    // Prevents NetworkIdMapper.Add -> ToString() -> Type.GetType(null) from aborting BlockToolbarModel replication packets!
+    private static FieldInfo? _dmActionTypeStrField;
+    private static PropertyInfo? _dmSetActionPropProp;
+    private static PropertyInfo? _dmMethodActionMethodProp;
 
     // Pairing burst signature tracker (bounded at 128 signatures)
     private sealed class PairingSkipStat
@@ -2219,6 +2227,65 @@ public static class CoopStabilityPatches
                     }
                 }
             }
+
+            // 23-24. BlockToolbarServerComponent.TryGetDetailModelType & DetailModel*ToolbarAction.ToString() null-guards
+            // Prevents NetworkIdMapper.Add -> ToString() -> Type.GetType(null) ArgumentNullException from dropping the entire BlockToolbarModel replication packet!
+            if (!_detailModelToolbarPatchesInstalled)
+            {
+                MethodInfo? tryGetDmMethod = typeof(Keen.Game2.Simulation.WorldObjects.CubeBlocks.Toolbar.BlockToolbarServerComponent)
+                    .GetMethod("TryGetDetailModelType", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                MethodInfo? tryGetDmRepl = typeof(CoopStabilityPatches).GetMethod(
+                    nameof(DetourTryGetDetailModelType),
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                if (tryGetDmMethod != null && tryGetDmRepl != null &&
+                    CoopDetour.PatchMethod(tryGetDmMethod, tryGetDmRepl, "BlockToolbarServerComponent.TryGetDetailModelType", _log))
+                {
+                    RuntimePatchesApplied++;
+                }
+
+                Type? dmBaseType = typeof(Keen.Game2.Simulation.GameSystems.Toolbars.Actions.DetailModelToolbarActionBase);
+                _dmActionTypeStrField = dmBaseType.GetField("_detailModelType", BindingFlags.NonPublic | BindingFlags.Instance);
+                Assembly simAsm = dmBaseType.Assembly;
+                Type? dmSetType = simAsm.GetType("Keen.Game2.Simulation.GameSystems.Toolbars.Actions.DetailModelSetToolbarAction");
+                Type? dmBtnType = simAsm.GetType("Keen.Game2.Simulation.GameSystems.Toolbars.Actions.DetailModelButtonToolbarAction");
+                Type? dmTogType = simAsm.GetType("Keen.Game2.Simulation.GameSystems.Toolbars.Actions.DetailModelToggleToolbarAction");
+                _dmSetActionPropProp = dmSetType?.GetProperty("Property", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _dmMethodActionMethodProp = (dmBtnType ?? dmTogType)?.GetProperty("Method", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                    ?? dmBtnType?.BaseType?.GetProperty("Method", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+                MethodInfo? toStrRepl = typeof(CoopStabilityPatches).GetMethod(
+                    nameof(DetourDetailModelToolbarActionToString),
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                if (toStrRepl != null)
+                {
+                    foreach (Type? actType in new[] { dmSetType, dmBtnType, dmTogType })
+                    {
+                        MethodInfo? ts = actType?.GetMethod("ToString", BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+                        if (ts != null && CoopDetour.PatchMethod(ts, toStrRepl, $"{actType!.Name}.ToString", _log))
+                        {
+                            RuntimePatchesApplied++;
+                        }
+                    }
+                }
+                _detailModelToolbarPatchesInstalled = true;
+            }
+
+            // 25. BuildingAnalyticsSessionComponent.OnDeleteBlock CrashShield
+            // Prevents async void NetworkStoryRemoteFaultException when deleting blocks in Co-op.
+            if (!_buildingAnalyticsOnDeletePatchInstalled && _config.EnableCrashShield)
+            {
+                Type baType = typeof(Keen.Game2.Client.RuntimeSystems.Analytics.SessionComponents.BuildingAnalyticsSessionComponent);
+                MethodInfo? onDelMethod = baType.GetMethod("OnDeleteBlock", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo? onDelRepl = typeof(CoopStabilityPatches).GetMethod(
+                    nameof(DetourBuildingAnalyticsOnDeleteBlock),
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                if (onDelMethod != null && onDelRepl != null &&
+                    CoopDetour.PatchMethod(onDelMethod, onDelRepl, "BuildingAnalyticsSessionComponent.OnDeleteBlock", _log))
+                {
+                    RuntimePatchesApplied++;
+                    _buildingAnalyticsOnDeletePatchInstalled = true;
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -2323,6 +2390,64 @@ public static class CoopStabilityPatches
             newIndex = list.Count;
         list.Insert(newIndex, item);
     }
+    private static Type? DetourTryGetDetailModelType(string? detailModel)
+    {
+        if (string.IsNullOrWhiteSpace(detailModel))
+            return null;
+
+        try
+        {
+            Type? type = Type.GetType(detailModel, throwOnError: false);
+            return type != null && type.IsAssignableTo(typeof(Keen.Game2.Simulation.StreamedUI.Terminal.ControlPanel.BlockDetails.BlockDetailModel))
+                ? type
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string DetourDetailModelToolbarActionToString(object self)
+    {
+        if (self == null)
+            return string.Empty;
+
+        string typeName = self.GetType().Name;
+        try
+        {
+            // During NetworkIdMapper.Add deserialization, _detailModelType is still null.
+            // Do NOT call get_Property()/get_Method() yet, or _detailModel/_property gets cached as null!
+            string? dmTypeStr = _dmActionTypeStrField?.GetValue(self) as string;
+            if (string.IsNullOrWhiteSpace(dmTypeStr))
+                return typeName + "(pending)";
+
+            if (_dmSetActionPropProp != null && _dmSetActionPropProp.DeclaringType?.IsInstanceOfType(self) == true)
+            {
+                if (_dmSetActionPropProp.GetValue(self) is PropertyInfo prop)
+                    return $"Set {prop.Name} ({prop.PropertyType})";
+            }
+            if (_dmMethodActionMethodProp != null && _dmMethodActionMethodProp.DeclaringType?.IsInstanceOfType(self) == true)
+            {
+                if (_dmMethodActionMethodProp.GetValue(self) is MethodInfo meth)
+                    return $"{typeName} {meth.Name}";
+            }
+            return typeName;
+        }
+        catch
+        {
+            return typeName;
+        }
+    }
+
+    private static void DetourBuildingAnalyticsOnDeleteBlock(
+        object self,
+        Entity entity,
+        Keen.Game2.Client.GameSystems.BlockPlacement.BlockPlacer.BlockPlacerEntityComponent.DeletedBlocksData data)
+    {
+        // Guarded telemetry hook: prevents unhandled async void NetworkStoryRemoteFaultException when deleting blocks in Co-op.
+    }
+
     private static void DetourToolsRenderOnToolCreated(
         object self,
         Keen.VRage.Multiplayer.Replications.FailureStrategies.SkipOnReplicationFail<Entity> tool)

@@ -1,11 +1,11 @@
 {
-    "version":  "2.3.18",
-    "tag":  "v2.3.18",
-    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.18.zip",
-    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.18/SE2-Coop4P-Freunde-v2.3.18.zip",
-    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.18",
-    "zipSha256":  "E9496A2017785020DC233DC20ADC441F6EFE2519DF22E1D262D75C7600AA8FDA",
-    "dllSha256":  "6E99144E8CE3ACA6ABCAAE5F57F4D8BB929F98E082FC9C80654BB71C5A552A93",
-    "releaseNotes":  "SE2 Co-op Mod v2.3.18 (Fix VRage sync Task completion, HashSet blockers cast, UI lease reopen without duplicate events, and idempotent empty-Tiles model binding)",
-    "publishedAt":  "2026-12-05T00:24:47Z"
+    "version":  "2.3.19",
+    "tag":  "v2.3.19",
+    "zipAssetName":  "SE2-Coop4P-Freunde-v2.3.19.zip",
+    "downloadUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/download/v2.3.19/SE2-Coop4P-Freunde-v2.3.19.zip",
+    "releasePageUrl":  "https://github.com/HerrDrobot/Space-Engineers-2-Coop-Mod/releases/tag/v2.3.19",
+    "zipSha256":  "598B596209F26987990D8DE8F73CAAD3F0FF0F24A3BC98C45A9CE2C85111AC47",
+    "dllSha256":  "D673229FC25144D196667E37D27A05368A7B0339256696E50816A62C4608CF32",
+    "releaseNotes":  "SE2 Co-op Mod v2.3.19 (Fix DetailModelSetToolbarAction.ToString() / TryGetDetailModelType(null) breaking cockpit BlockToolbarModel replication \u0026 causing ToolbarActionGroup crash, plus BuildingAnalytics.OnDeleteBlock CrashShield)",
+    "publishedAt":  "2026-12-05T01:53:49Z"
 }
