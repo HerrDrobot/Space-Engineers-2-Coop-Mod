@@ -5385,7 +5385,7 @@ public static class CoopStabilityPatches
                 if (boxedSignal == null)
                     continue;
 
-                if (ShouldFilterOutboundSignal(self, netMapper, isServer, boxedSignal, out string? filterReason))
+                if (ShouldFilterOutboundSignal(self, netMapper, isServer, boxedSignal, deepGraphScan: false, out string? filterReason))
                 {
                     long total = Interlocked.Increment(ref _filteredServerSignalsCount);
                     MaybeLogRateLimited(ref _lastFilteredSignalSummaryTicks,
@@ -5409,7 +5409,7 @@ public static class CoopStabilityPatches
 
         try
         {
-            SanitizeQueuedOutboundSignals(self, dropAllEntitySignals: false);
+            SanitizeQueuedOutboundSignals(self, dropAllEntitySignals: false, deepGraphScan: false);
             _oopDispatchBatchAction(self, true);
         }
         catch (SerializationException ex) when (IsNoMatchingLocalPairing(ex))
@@ -5417,7 +5417,7 @@ public static class CoopStabilityPatches
             RecordShieldCatch("OutOfProcessPeerTransport.DispatchMessages (unpaired outbound entity)", ex);
             try
             {
-                int dropped = SanitizeQueuedOutboundSignals(self, dropAllEntitySignals: true);
+                int dropped = SanitizeQueuedOutboundSignals(self, dropAllEntitySignals: true, deepGraphScan: true);
                 LogOnce("oop_outbound_recover_" + dropped,
                     $"[OutboundSignalGuard] Recovered DispatchMessages batch after dropping {dropped} signal(s) with unmapped entity references.");
                 _oopDispatchBatchAction(self, false);
@@ -5434,7 +5434,7 @@ public static class CoopStabilityPatches
         }
     }
 
-    private static int SanitizeQueuedOutboundSignals(object transport, bool dropAllEntitySignals)
+    private static int SanitizeQueuedOutboundSignals(object transport, bool dropAllEntitySignals, bool deepGraphScan)
     {
         if (_oopSeqCommField?.GetValue(transport) is not object seqComm)
             return 0;
@@ -5452,7 +5452,7 @@ public static class CoopStabilityPatches
             object? sig = signals[i];
             bool bad = sig == null ||
                        (dropAllEntitySignals && SignalContainsAnyEntity(sig)) ||
-                       ShouldFilterOutboundSignal(transport, netMapper, isServer, sig, out _);
+                       ShouldFilterOutboundSignal(transport, netMapper, isServer, sig, deepGraphScan, out _);
             keepIndices.Add(!bad);
             if (bad)
                 dropped++;
@@ -5532,7 +5532,11 @@ public static class CoopStabilityPatches
         }
     }
 
-    private static bool ShouldFilterOutboundSignal(object transport, object? netMapper, bool isServer, object boxedSignal, out string? reason)
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, FieldInfo[]> _keenGraphFieldsCache = new();
+    [ThreadStatic]
+    private static HashSet<object>? _threadGraphVisited;
+
+    private static bool ShouldFilterOutboundSignal(object transport, object? netMapper, bool isServer, object boxedSignal, bool deepGraphScan, out string? reason)
     {
         reason = null;
         if (_recSignalArgsField?.GetValue(boxedSignal) is not IList args || args.Count == 0)
@@ -5558,8 +5562,20 @@ public static class CoopStabilityPatches
                 if (objArg is Entity directEnt && !IsEntityValidForOutbound(transport, netMapper, isServer, directEnt, out reason))
                     return true;
 
-                if (ObjectGraphHasBadEntity(objArg, transport, netMapper, isServer, depth: 0, new HashSet<object>(ReferenceEqualityComparer.Instance), out reason))
-                    return true;
+                if (deepGraphScan)
+                {
+                    var visited = _threadGraphVisited ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
+                    visited.Clear();
+                    try
+                    {
+                        if (ObjectGraphHasBadEntity(objArg, transport, netMapper, isServer, depth: 0, visited, out reason))
+                            return true;
+                    }
+                    finally
+                    {
+                        visited.Clear();
+                    }
+                }
             }
         }
 
@@ -5629,6 +5645,13 @@ public static class CoopStabilityPatches
 
         if (root is IEnumerable enumerable)
         {
+            if (t.IsArray)
+            {
+                Type? elem = t.GetElementType();
+                if (elem != null && (elem.IsPrimitive || elem == typeof(string) || elem.IsEnum))
+                    return false;
+            }
+
             int limit = 0;
             foreach (object? item in enumerable)
             {
@@ -5641,11 +5664,23 @@ public static class CoopStabilityPatches
 
         if (t.Namespace?.StartsWith("Keen.", StringComparison.Ordinal) == true)
         {
-            foreach (FieldInfo f in t.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+            FieldInfo[] fields = _keenGraphFieldsCache.GetOrAdd(t, static type =>
             {
-                if (f.FieldType.IsPrimitive || f.FieldType == typeof(string) || f.FieldType.IsEnum)
-                    continue;
-                object? val = f.GetValue(root);
+                FieldInfo[] all = type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                var list = new List<FieldInfo>(all.Length);
+                for (int i = 0; i < all.Length; i++)
+                {
+                    FieldInfo f = all[i];
+                    if (f.FieldType.IsPrimitive || f.FieldType == typeof(string) || f.FieldType.IsEnum)
+                        continue;
+                    list.Add(f);
+                }
+                return list.Count == 0 ? Array.Empty<FieldInfo>() : list.ToArray();
+            });
+
+            for (int i = 0; i < fields.Length; i++)
+            {
+                object? val = fields[i].GetValue(root);
                 if (val != null && ObjectGraphHasBadEntity(val, transport, netMapper, isServer, depth + 1, visited, out reason))
                     return true;
             }
